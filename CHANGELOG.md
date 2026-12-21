@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to Multi Roblox.
+
+## 1.0.4
+
+- Real Roblox avatars and usernames on the account cards
+- Game windows show the account name (Roblox - Main)
+- Play time statistics: today on each card, more under Stats
+- Favourite games: save with the star, pick from the list
+- Colour themes: Aurora, Neon, Ocean, Sunset and Minimal (Settings)
+- Slim scrollbar in the theme colours
+- Account order: drag accounts by their handle to reorder them
+- The order decides where each game goes when arranging, and the launch order
+- New layout: Main (the first account big on the left, the others on the right)
+- Groups: set the launch order with arrows and mark a main account with a star
+- After Play all, a group with a main account uses the Main + others layout
+- While a group is playing, Play all is greyed out and Kill closes its games
+- Coloured status badges and a cleaner account list
+- Fixed the 'Failed to load Python DLL' error after an update
+
+## 1.0.3
+
+- Auto clicker (off by default): turn it on in Settings
+- Clicks where your mouse is: only over Roblox games, or anywhere
+- Shows a live click counter, or why it is paused
+- Closing Multi Roblox can also close all Roblox games (Settings)
+- Speed from 1 ms, with quick presets; F6 starts and stops it
+- The What's new window now opens in the middle of the app
+
+## 1.0.2
+
+- Fixed updates being undone because the app was still closing
+- The installer now closes Multi Roblox reliably and keeps a log
+
+## 1.0.1
+
+- Arrange: lay out all game windows on the screen with one click
+- Layouts: grid, side by side, rows and cascade
+- Games are arranged automatically after Play all (can be turned off)
+- Version badge next to the title opens this window
+- Footer buttons no longer disappear when the window is narrow
+
+## 1.0.0
+
+- First release
+- Run several Roblox accounts at once, each with its own saved login
+- Join by game ID or private server link
+- Groups: launch several accounts one after another with Play all
+- Games are recognised per account: Ready / Launching / In game
+- Settings: start with Windows, your name, welcome screen
+- Performance: low priority for games, free RAM, minimize all games
+- Updates: an Update button appears when a new version is out
+- What's new window with the list of changes
