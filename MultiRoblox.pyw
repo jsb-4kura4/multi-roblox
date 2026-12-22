@@ -5,6 +5,7 @@ Each account has its own folder with its session and passwords next to the progr
 """
 import csv
 import ctypes
+import functools
 import faulthandler
 import json
 import importlib.util
@@ -59,11 +60,24 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.7": ["New: reordering accounts carries the whole tile with a glow, and it glides into its new place",
+              "New: the window has a fixed size, so it can no longer be stretched or lag when resized",
+              "Fixed: the app lagged when the window was resized (most of all with group tiles)",
+              "Fixed: Settings were cut off in a narrow window and stuck to the left in a wide one",
+              "Fixed: an account whose name equals its Roblox username showed \"Roblox account\" instead of @username",
+              "New: Stats page with Today, 7 days and All time totals",
+              "New: switch between the last 7 and 30 days",
+              "New: one chart for all accounts, each in its own colour; point at a day to see who played and how long",
+              "New: accounts in Stats are sorted by play time, with their avatars",
+              "Look: new icons at the bottom in the style of the logo",
+              "Look: Add-ons tab redesigned; an add-on's settings open inside its own card",
+              "Look: new Auto clicker speed window; small windows have rounded corners",
+              "Look: new New group / Edit group page, with avatars and a Save button that stays visible"],
     "1.0.6": ["Fixed: after Kill, starting the same account again could crash Roblox right away",
               "Fixed: a game picked on the Roblox website could close right away while other accounts were playing",
               "Fixed: a game that Roblox reopened by itself (e.g. Reconnect) showed its account as Ready",
@@ -499,7 +513,7 @@ class Field(tk.Entry):
     def __init__(self, parent, placeholder="", width=None, **options):
         self._bg, self._focused = CARD, False
         sk = parent.winfo_fpixels("1i") / 96
-        self._scale, self._pad = sk, int(14 * sk)
+        self._scale, self._pad, self._radius = sk, int(14 * sk), 10
         self.holder = tk.Canvas(parent, bg=parent["bg"], highlightthickness=0,
                                   width=int((width or 20) * 8 * sk) + 2 * self._pad,
                                   height=int(40 * sk))
@@ -520,7 +534,7 @@ class Field(tk.Entry):
         if w < 10:
             return
         c.delete("tlo")
-        rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int(10 * self._scale)), fill=self._bg,
+        rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int(self._radius * self._scale)), fill=self._bg,
                     outline=ACCENT if self._focused else BORDER, width=2 if self._focused else 1,
                     tags="tlo")
         c.tag_lower("tlo")
@@ -562,7 +576,7 @@ class Field(tk.Entry):
         return "" if self.empty else tk.Entry.get(self)
 
 
-def panel(parent, width_px, padx=16, pady=6):
+def panel(parent, width_px, padx=16, pady=6, radius=18):
     """Rounded box that grows with its content. Returns (canvas, inner frame)."""
     sk = parent.winfo_fpixels("1i") / 96
     px, py = int(padx * sk), int(pady * sk)
@@ -578,7 +592,7 @@ def panel(parent, width_px, padx=16, pady=6):
         if w < 10:
             return
         c.delete("tlo")
-        rounded_rect(c, 1, 1, w - 1, h - 1, int(18 * sk), fill=CARD, outline=BORDER, tags="tlo")
+        rounded_rect(c, 1, 1, w - 1, h - 1, int(radius * sk), fill=CARD, outline=BORDER, tags="tlo")
         c.tag_lower("tlo")
         c.itemconfigure(window_id, width=w - 2 * px)
 
@@ -587,7 +601,33 @@ def panel(parent, width_px, padx=16, pady=6):
     return c, inner
 
 
-def card(parent, height_px=68, position="only"):
+def tint_box(parent, fill, outline="", radius=12, padx=12, pady=8, width_px=200):
+    """Small rounded box in a soft colour that grows with its content. Returns (canvas, inner)."""
+    sk = parent.winfo_fpixels("1i") / 96
+    px, py = int(padx * sk), int(pady * sk)
+    c = tk.Canvas(parent, bg=parent["bg"], highlightthickness=0, width=int(width_px * sk),
+                  height=20)
+    inner = tk.Frame(c, bg=fill)
+    window_id = c.create_window(px, py, window=inner, anchor="nw")
+
+    def draw(_e=None):
+        w, h = c.winfo_width(), inner.winfo_reqheight() + 2 * py
+        if int(c["height"]) != h:
+            c.configure(height=h)
+        if w < 10:
+            return
+        c.delete("tlo")
+        rounded_rect(c, 1, 1, w - 1, h - 1, int(radius * sk), fill=fill, outline=outline,
+                     tags="tlo")
+        c.tag_lower("tlo")
+        c.itemconfigure(window_id, width=w - 2 * px)
+
+    c.bind("<Configure>", draw)
+    inner.bind("<Configure>", draw)
+    return c, inner
+
+
+def card(parent, height_px=68, position="only", radius=15):
     """Rounded card with a hover outline. Returns (canvas, inner frame, bind_hover).
     position "first"/"middle"/"last" joins cards into one panel with thin dividers;
     hover and state then show as a small coloured marker on the left."""
@@ -604,7 +644,7 @@ def card(parent, height_px=68, position="only"):
         if w < 10:
             return
         if position == "only":
-            rounded_rect(c, 1, 1, w - 1, h - 1, int(15 * sk), fill=CARD,
+            rounded_rect(c, 1, 1, w - 1, h - 1, int(radius * sk), fill=CARD,
                          outline=state_name["border"], tags="tlo")
         else:
             rr = int(15 * sk)
@@ -648,7 +688,7 @@ def card(parent, height_px=68, position="only"):
         for child in w.winfo_children():
             hook_hover(child)
 
-    c.bind("<Configure>", draw)
+    c.bind("<Configure>", throttled(c, draw))
     return c, inner, hook_hover
 
 
@@ -902,9 +942,26 @@ class Window(tk.Frame):
             else:  # a card in the middle of a darker background
                 self.backdrop.configure(bg=mix(BG, "#000000", 0.35))
                 self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
-                self.configure(highlightthickness=1, highlightbackground=BORDER,
-                               highlightcolor=BORDER)
-                self.place(in_=self.backdrop, relx=0.5, rely=0.45, anchor="center")
+                # a rounded card: the page sits inside a canvas that draws the rounded outline
+                self.configure(highlightthickness=0)
+                inset, radius = int(10 * sk), int(28 * sk)
+                shell = tk.Canvas(self.backdrop, bg=self.backdrop["bg"], highlightthickness=0)
+
+                def fit(_e=None):
+                    if not self.winfo_exists() or not shell.winfo_exists():
+                        return
+                    w = self.winfo_reqwidth() + 2 * inset
+                    h = self.winfo_reqheight() + 2 * inset
+                    if (int(shell["width"]), int(shell["height"])) != (w, h) or not shell.find_all():
+                        shell.configure(width=w, height=h)
+                        shell.delete("all")
+                        rounded_rect(shell, 1, 1, w - 1, h - 1, radius, fill=self["bg"],
+                                     outline=BORDER)
+
+                fit()
+                shell.place(relx=0.5, rely=0.45, anchor="center")
+                self.place(in_=shell, x=inset, y=inset)
+                self.bind("<Configure>", fit, add="+")
                 self.backdrop.bind("<Button-1>", lambda e: None)
             self.backdrop.lift()
             tk.Frame.lift(self)
@@ -1330,7 +1387,8 @@ def rounded_points(x1, y1, x2, y2, r):
     return points
 
 
-def button(parent, txt, colour, action, width_px=100, height_px=36, hover=None, disabled=False):
+def button(parent, txt, colour, action, width_px=100, height_px=36, hover=None, disabled=False,
+           round_=None):
     """Rounded button with a hover highlight (greyed out and inactive if disabled)."""
     sk = parent.winfo_fpixels("1i") / 96
     w, h = int(width_px * sk), int(height_px * sk)
@@ -1343,7 +1401,8 @@ def button(parent, txt, colour, action, width_px=100, height_px=36, hover=None, 
         rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int(10 * sk)), fill=BORDER, outline="")
         c.create_text(w // 2, h // 2, text=txt, fill=DIMMED, font=font)
         return c
-    bg_id = rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int(10 * sk)), fill=colour, outline="")
+    bg_id = rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int((round_ or 10) * sk)),
+                         fill=colour, outline="")
     c.create_text(w // 2, h // 2, text=txt, fill="white", font=font)
     c.bind("<Enter>", lambda e: fade_colour(c, bg_id, hover or lighten(colour)))
     c.bind("<Leave>", lambda e: fade_colour(c, bg_id, colour))
@@ -1727,60 +1786,144 @@ def group_step():
 
 
 def edit_group(old_name=None):
-    """Dialog to create or edit a group."""
+    """Page to create or edit a group."""
     sk = root.winfo_fpixels("1i") / 96
     group_data = settings["groups"].get(old_name, {}) if old_name else {}
-    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    d = Window(root, bg=BG, padx=int(18 * sk), pady=int(18 * sk))
     d.title("Edit group" if old_name else "New group")
     d.resizable(False, False)
     d.transient(root)
-    tk.Label(d, text="Edit group" if old_name else "New group", bg=BG, fg=TEXT,
-             font=("Segoe UI", 15, "bold")).pack(anchor="w")
-    tk.Label(d, text="Accounts launch one by one, in the order you set.", bg=BG, fg=MUTED,
-             font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
+    # Save / Cancel stay at the bottom; the rest scrolls if there are many accounts
+    bottom_row = tk.Frame(d, bg=BG)
+    bottom_row.pack(side="bottom", fill="x", pady=(12, 0))
+    scroller = tk.Canvas(d, bg=BG, highlightthickness=0)
+    scroller.pack(side="left", fill="both", expand=True)
+    o = tk.Frame(scroller, bg=BG)
+    content_id = scroller.create_window(0, 0, window=o, anchor="nw")
 
-    def caption(t):
-        tk.Label(d, text=t, bg=BG, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(
-            anchor="w", pady=(8, 4))
+    def fit_content(e):
+        w = min(e.width, int(560 * sk))
+        scroller.itemconfigure(content_id, width=w)
+        scroller.coords(content_id, (e.width - w) // 2, 0)
 
-    caption("NAME")
-    f_name = Field(d, "e.g. AFK farm", width=34)
+    scroller.bind("<Configure>", fit_content)
+    o.bind("<Configure>", lambda e: scroller.configure(scrollregion=(0, 0, e.width, e.height)))
+    d.bind("<MouseWheel>", lambda e: scroller.yview_scroll(-e.delta // 120, "units"))
+
+    def wrap_to(label, frame):
+        label.configure(wraplength=int(90 * sk))
+        frame.bind("<Configure>", lambda e: label.configure(wraplength=max(int(90 * sk), e.width)),
+                   add="+")
+
+    # heading
+    head = tk.Frame(o, bg=BG)
+    head.pack(fill="x", pady=(0, 6))
+    picture = icon_picture("arrange", int(44 * sk), BG, 1.0)
+    logo = tk.Label(head, image=picture, bg=BG, bd=0)
+    logo.picture = picture  # keep a reference
+    logo.pack(side="left")
+    titles = tk.Frame(head, bg=BG)
+    titles.pack(side="left", padx=(14, 0))
+    tk.Label(titles, text="Edit group" if old_name else "New group", bg=BG, fg=TEXT,
+             font=("Segoe UI", 17, "bold")).pack(anchor="w")
+    tk.Label(titles, text="Accounts launch one by one, in the order you set.", bg=BG, fg=MUTED,
+             font=("Segoe UI", 9)).pack(anchor="w")
+
+    def section(title_text, glyph, colour=None):
+        h = tk.Frame(o, bg=BG)
+        h.pack(anchor="w", pady=(16, 6))
+        tk.Label(h, text=glyph, bg=BG, fg=colour or ACCENT,
+                 font=("Segoe UI Symbol", 10, "bold")).pack(side="left")
+        tk.Label(h, text=title_text, bg=BG, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(
+            side="left", padx=(6, 0))
+        c, box = panel(o, 340, padx=18, pady=14, radius=26)
+        c.pack(fill="x")
+        return box
+
+    def labelled(box, title_text, note=None, first=False):
+        row_ = tk.Frame(box, bg=CARD)
+        row_.pack(fill="x", pady=(0 if first else int(12 * sk), int(5 * sk)))
+        tk.Label(row_, text=title_text, bg=CARD, fg=TEXT, font=("Segoe UI", 10, "bold")).pack(
+            side="left")
+        if note:
+            tk.Label(row_, text=note, bg=CARD, fg=FAINT, font=("Segoe UI", 8)).pack(
+                side="left", padx=(8, 0), pady=(2, 0))
+        return row_
+
+    def field(parent, placeholder, width=None):
+        f = Field(parent, placeholder, width=width)
+        f.configure(bg=BG)
+        f._radius = 16
+        return f
+
+    # details
+    details = section("DETAILS", "✎")
+    labelled(details, "Name", first=True)
+    f_name = field(details, "e.g. AFK farm", width=34)
     if old_name:
         f_name._focus_in()
         f_name.insert(0, old_name)
-    f_name.pack(fill="x", ipady=6)
-    caption("GAME ID OR LINK (EMPTY = USE THE MAIN FIELD)")
-    f_game = Field(d, "Game ID or private server link")
+    f_name.pack(fill="x", ipady=5)
+    labelled(details, "Game", "empty = use the Join a game field")
+    f_game = field(details, "Game ID or private server link")
     if group_data.get("game"):
         f_game._focus_in()
         f_game.insert(0, group_data["game"])
-    f_game.pack(fill="x", ipady=6)
-    caption("DELAY BETWEEN ACCOUNTS (SECONDS)")
-    f_delay = Field(d, "5")
+    f_game.pack(fill="x", ipady=5)
+    delay_row = tk.Frame(details, bg=CARD)
+    delay_row.pack(fill="x", pady=(int(14 * sk), 0))
+    tk.Label(delay_row, text="Delay between accounts", bg=CARD, fg=TEXT,
+             font=("Segoe UI", 10, "bold")).pack(side="left")
+    tk.Label(delay_row, text="seconds", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(
+        side="right", padx=(8, 0))
+    f_delay = field(delay_row, "5", width=5)
     if "delay" in group_data:
         f_delay._focus_in()
         f_delay.insert(0, str(group_data["delay"]))
-    f_delay.pack(fill="x", ipady=6)
+    f_delay.pack(side="right", ipady=3)
 
-    caption("ACCOUNTS")
-    box_canvas, box = panel(d, 340, padx=16, pady=4)
-    box_canvas.pack(fill="x")
+    # accounts
+    box = section("ACCOUNTS", "☺")
     accounts = ordered_accounts()
     chosen = [k for k in group_data.get("accounts", []) if k in accounts]  # = launch order
     main_pick = {"k": group_data.get("main") if group_data.get("main") in chosen else None}
+    rows_box = tk.Frame(box, bg=CARD)
+    rows_box.pack(fill="x")
+
+    def avatar_dot(parent, k, size, on):
+        c = tk.Canvas(parent, width=size, height=size, bg=CARD, highlightthickness=0)
+        picture_ = small_avatar(k, size - 2)
+        colour = account_colour(k)
+        c.create_oval(0, 0, size - 1, size - 1, outline="",
+                      fill=mix(CARD, colour, 0.4 if picture_ else (1.0 if on else 0.35)))
+        if picture_:
+            c.create_image(size // 2, size // 2, image=picture_)
+            c.picture = picture_
+        else:
+            c.create_text(size // 2, size // 2, text=k[:1].upper(), fill="white",
+                          font=("Segoe UI", 10, "bold"))
+        return c
+
+    def order_badge(parent, number):
+        size = int(22 * sk)
+        c = tk.Canvas(parent, width=size, height=size, bg=CARD, highlightthickness=0)
+        c.create_oval(0, 0, size - 1, size - 1, fill=ACCENT, outline="")
+        c.create_text(size // 2, size // 2, text=str(number), fill="white",
+                      font=("Segoe UI", 8, "bold"))
+        return c
 
     def draw_accounts():
-        for w in box.winfo_children():
+        for w in rows_box.winfo_children():
             w.destroy()
         if not accounts:
-            tk.Label(box, text="Add accounts first.", bg=CARD, fg=MUTED).pack(pady=8)
+            tk.Label(rows_box, text="Add accounts first.", bg=CARD, fg=MUTED).pack(pady=8)
             return
         # chosen accounts first (in launch order), then the rest
         for i, k in enumerate(chosen + [k for k in accounts if k not in chosen]):
             if i:
-                tk.Frame(box, bg=BORDER, height=1).pack(fill="x")
-            row_frame = tk.Frame(box, bg=CARD)
-            row_frame.pack(fill="x", pady=int(5 * sk))
+                tk.Frame(rows_box, bg=mix(CARD, BORDER, 0.8), height=1).pack(fill="x")
+            row_frame = tk.Frame(rows_box, bg=CARD)
+            row_frame.pack(fill="x", pady=int(7 * sk))
             on = k in chosen
 
             def on_change(v, k=k):
@@ -1808,25 +1951,29 @@ def edit_group(old_name=None):
 
                 is_main = main_pick["k"] == k
                 button(row_frame, "★ Main" if is_main else "☆ Main", VIOLET if is_main else BORDER,
-                         toggle_main, width_px=70, height_px=28).pack(
-                    side="right", padx=(0, 8))
-                button(row_frame, "▼", BORDER, lambda f=move: f(o=1), width_px=28, height_px=28).pack(
-                    side="right", padx=(0, 4))
-                button(row_frame, "▲", BORDER, lambda f=move: f(o=-1), width_px=28, height_px=28).pack(
-                    side="right", padx=(0, 4))
-                tk.Label(row_frame, text=f"{index + 1}", bg=ACCENT, fg="white", width=2,
-                         font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+                       toggle_main, width_px=70, height_px=28, round_=14).pack(
+                    side="right", padx=(0, 10))
+                button(row_frame, "▼", BORDER, lambda f=move: f(o=1), width_px=28, height_px=28,
+                       round_=14).pack(side="right", padx=(0, 4))
+                button(row_frame, "▲", BORDER, lambda f=move: f(o=-1), width_px=28, height_px=28,
+                       round_=14).pack(side="right", padx=(0, 4))
+                order_badge(row_frame, index + 1).pack(side="left", padx=(0, 8))
+            avatar_dot(row_frame, k, int(30 * sk), on).pack(side="left", padx=(0, 9))
             tk.Label(row_frame, text=k, bg=CARD, fg=TEXT if on else MUTED,
                      font=("Segoe UI", 10, "bold")).pack(side="left")
 
     draw_accounts()
-    tk.Label(d, text="▲▼ = launch order (also the order on the screen).  "
-             "☆ Main = main account: it gets the big window after Play all.", bg=BG, fg=MUTED,
-             font=("Segoe UI", 8), justify="left", wraplength=int(380 * sk)).pack(
-        anchor="w", pady=(6, 0))
+    tint = mix(CARD, ACCENT, 0.1)
+    hint_box, hint = tint_box(box, tint, outline=mix(CARD, ACCENT, 0.25), radius=14, padx=12, pady=8)
+    hint_box.pack(fill="x", pady=(int(10 * sk), 0))
+    hint_label = tk.Label(hint, text="▲ ▼ change the launch order, also the order on the screen.   "
+                          "★ Main marks the main account: it gets the big window after Play all.",
+                          bg=tint, fg=TEXT_2, font=("Segoe UI", 8), justify="left", anchor="w")
+    hint_label.pack(fill="x")
+    wrap_to(hint_label, hint)
 
-    err = tk.Label(d, text="", bg=BG, fg=RED, font=("Segoe UI", 9))
-    err.pack(anchor="w", pady=(8, 0))
+    err = tk.Label(bottom_row, text="", bg=BG, fg=RED, font=("Segoe UI", 9), justify="left")
+    err.pack(side="left")
 
     def save(_e=None):
         name = f_name.get().strip()
@@ -1855,15 +2002,12 @@ def edit_group(old_name=None):
         d.destroy()
         refresh()
 
-    button_row = tk.Frame(d, bg=BG)
-    button_row.pack(fill="x", pady=(10, 0))
-    button(button_row, "Save", ACCENT, save, width_px=100, height_px=38).pack(side="right")
-    button(button_row, "Cancel", BORDER, d.destroy, width_px=90, height_px=38).pack(side="right", padx=8)
+    button(bottom_row, "Save", ACCENT, save, width_px=100, height_px=38, round_=19).pack(side="right")
+    button(bottom_row, "Cancel", BORDER, d.destroy, width_px=90, height_px=38, round_=19).pack(
+        side="right", padx=8)
     d.bind("<Escape>", lambda e: d.destroy())
     d.bind("<Return>", save)
     d.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_reqwidth()) // 2
-    d.geometry(f"+{max(0, x)}+{root.winfo_rooty() + int(30 * sk)}")
     dark_title_bar(d)
     d.grab_set()
     f_name.focus_set()
@@ -1995,7 +2139,7 @@ def game_icon_path(game):
     return None
 
 
-def cover_picture(path, width, height, radius, keep=False):
+def cover_picture(path, width, height, radius, keep=False, only_cached=False):
     """The game's icon as a tile cover: fills width x height (cropped from the middle),
     darkened a little and fading into the card colour at the bottom, top corners rounded.
     Made once per size and kept."""
@@ -2005,6 +2149,8 @@ def cover_picture(path, width, height, radius, keep=False):
         return None
     if key in picture_cache:
         return picture_cache[key]
+    if only_cached:
+        return None  # while the window is being resized: not made yet
     picture_cache[key] = None
     try:
         source = tk.PhotoImage(file=str(path))
@@ -2030,16 +2176,17 @@ def cover_picture(path, width, height, radius, keep=False):
             else:
                 fade = 0.0 if t < 0.45 else ((t - 0.45) / 0.55) ** 1.4  # into the card colour
                 dark = 0.18
+            # per row: pixel = pixel * keep + add (darkening and fading, worked out once)
+            keep_ = (1 - dark) * (1 - fade)
+            add_r = shade[0] * dark * (1 - fade) + card[0] * fade
+            add_g = shade[1] * dark * (1 - fade) + card[1] * fade
+            add_b = shade[2] * dark * (1 - fade) + card[2] * fade
             pixels = []
             for px in source.tk.splitlist(row):
-                r_, g_, b_ = int(px[1:3], 16), int(px[3:5], 16), int(px[5:7], 16)
-                r_ += (shade[0] - r_) * dark
-                g_ += (shade[1] - g_) * dark
-                b_ += (shade[2] - b_) * dark
-                r_ += (card[0] - r_) * fade
-                g_ += (card[1] - g_) * fade
-                b_ += (card[2] - b_) * fade
-                pixels.append(f"#{int(r_):02x}{int(g_):02x}{int(b_):02x}")
+                v = int(px[1:7], 16)
+                pixels.append("#%02x%02x%02x" % (int((v >> 16) * keep_ + add_r),
+                                                 int(((v >> 8) & 255) * keep_ + add_g),
+                                                 int((v & 255) * keep_ + add_b)))
             out.append("{" + " ".join(pixels) + "}")
         cover = tk.PhotoImage(width=w, height=h)
         cover.put(" ".join(out))
@@ -2240,53 +2387,237 @@ def time_today(account):
     return stats["days"].get(time.strftime("%Y-%m-%d"), {}).get(account, 0)
 
 
+def account_colour(name):
+    return AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
+
+
 def show_stats():
+    """Play time page: totals, a stacked chart per day (one colour per account) and a list
+    of the accounts. Everything is drawn on one canvas, so it opens and scrolls in one piece."""
     sk = root.winfo_fpixels("1i") / 96
-    o = Window(root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
+    o = Window(root, bg=BG)
     o.title("Play time")
-    o.resizable(False, False)
-    o.transient(root)
-    tk.Label(o, text="Play time", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(anchor="w")
-    tk.Label(o, text="Time each account spent in a game (last 7 days).", bg=BG, fg=MUTED,
-             font=("Segoe UI", 9)).pack(anchor="w", pady=(0, 10))
-    days = [time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * i))
-           for i in range(6, -1, -1)]
+    c = tk.Canvas(o, bg=BG, highlightthickness=0)
+    c.pack(fill="both", expand=True)
+    view = {"period": 7, "hover": None, "width": 0, "slots": []}
     accounts = ordered_accounts()
-    max_value = max([stats["days"].get(d, {}).get(k, 0) for d in days for k in accounts] + [1])
-    if not accounts:
-        tk.Label(o, text="No accounts yet.", bg=BG, fg=MUTED).pack(pady=20)
-    for k in accounts:
-        c, p = panel(o, 380, padx=16, pady=10)
-        c.pack(fill="x", pady=4)
-        top_row = tk.Frame(p, bg=CARD)
-        top_row.pack(fill="x")
-        tk.Label(top_row, text=k, bg=CARD, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(side="left")
-        week = sum(stats["days"].get(d, {}).get(k, 0) for d in days)
-        tk.Label(top_row, text=f"Today {format_time(time_today(k))}   ·   7 days "
-                 f"{format_time(week)}   ·   All {format_time(stats['total'].get(k, 0))}",
-                 bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="right")
-        w, h = int(340 * sk), int(46 * sk)
-        chart = tk.Canvas(p, width=w, height=h, bg=CARD, highlightthickness=0)
-        chart.pack(fill="x", pady=(8, 0))
-        slot_w = w // 7
+
+    def seconds(day, account):
+        return stats["days"].get(day, {}).get(account, 0)
+
+    def draw(_e=None):
+        w = c.winfo_width()
+        if w < 100:
+            return
+        view["width"] = w
+        top = c.canvasy(0)
+        c.delete("all")
+        view["slots"] = []
+        view["hover"] = None
+        pad = int(22 * sk)
+        inner = w - 2 * pad
+        n = view["period"]
+        days = [time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * i))
+                for i in range(n - 1, -1, -1)]
+        today_key = days[-1]
+        y = int(18 * sk)
+        c.create_text(pad, y, text="Play time", anchor="nw", fill=TEXT,
+                      font=("Segoe UI", 16, "bold"))
+        c.create_text(pad, y + int(30 * sk), anchor="nw", fill=MUTED, font=("Segoe UI", 9),
+                      text="How long each account was in a game.")
+        # 7 / 30 days switch
+        seg_w, seg_h = int(58 * sk), int(28 * sk)
+        x2 = w - pad
+        rounded_rect(c, x2 - 2 * seg_w - 4, y + 2, x2, y + 2 + seg_h + 4, int(10 * sk),
+                     fill=CARD, outline=BORDER)
+        for i, period in enumerate((7, 30)):
+            sx = x2 - 2 * seg_w - 2 + i * seg_w
+            on = period == n
+            if on:
+                rounded_rect(c, sx, y + 4, sx + seg_w, y + 4 + seg_h, int(8 * sk), fill=ACCENT,
+                             outline="", tags=f"p{period}")
+            c.create_text(sx + seg_w / 2, y + 4 + seg_h / 2, text=f"{period} days",
+                          fill="white" if on else MUTED, font=("Segoe UI", 9, "bold"),
+                          tags=f"p{period}")
+            c.create_rectangle(sx, y + 4, sx + seg_w, y + 4 + seg_h, fill="", outline="",
+                               tags=f"p{period}")
+            c.tag_bind(f"p{period}", "<Button-1>", lambda e, p=period: choose(p))
+            c.tag_bind(f"p{period}", "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(f"p{period}", "<Leave>", lambda e: c.configure(cursor=""))
+        y += int(62 * sk)
+        # three totals
+        today_total = sum(seconds(today_key, k) for k in accounts)
+        period_total = sum(seconds(d, k) for d in days for k in accounts)
+        all_total = sum(stats["total"].get(k, 0) for k in accounts)
+        gap = int(10 * sk)
+        tw = (inner - 2 * gap) / 3
+        th = int(64 * sk)
+        for i, (label, value) in enumerate((("Today", today_total),
+                                            (f"Last {n} days", period_total),
+                                            ("All time", all_total))):
+            tx = pad + i * (tw + gap)
+            rounded_rect(c, tx, y, tx + tw, y + th, int(14 * sk), fill=CARD, outline=BORDER)
+            c.create_text(tx + int(14 * sk), y + int(14 * sk), text=label, anchor="nw",
+                          fill=MUTED, font=("Segoe UI", 8, "bold"))
+            c.create_text(tx + int(14 * sk), y + th - int(12 * sk), text=format_time(value),
+                          anchor="sw", fill=TEXT if value else FAINT,
+                          font=("Segoe UI", 15, "bold"))
+        y += th + int(14 * sk)
+        # stacked chart: one bar per day, one colour per account
+        ch = int(176 * sk)
+        rounded_rect(c, pad, y, w - pad, y + ch, int(16 * sk), fill=CARD, outline=BORDER)
+        cx1, cx2 = pad + int(14 * sk), w - pad - int(14 * sk)
+        base = y + ch - int(28 * sk)
+        peak = max([sum(seconds(d, k) for k in accounts) for d in days] + [60])
+        step = 3600 if peak > 2 * 3600 else 1800 if peak > 3600 else 900
+        lines = max(1, min(4, int(peak // step) + 1))
+        scale = (base - y - int(22 * sk)) / (step * lines)
+        for i in range(1, lines + 1):  # guide lines with hours
+            ly = base - i * step * scale
+            c.create_line(cx1 + int(30 * sk), ly, cx2, ly, fill=mix(CARD, BORDER, 0.6), dash=(2, 4))
+            c.create_text(cx1, ly, text=format_time(i * step), anchor="w", fill=FAINT,
+                          font=("Segoe UI", 7))
+        c.create_line(cx1 + int(30 * sk), base, cx2, base, fill=BORDER)
+        slot = (cx2 - cx1 - int(30 * sk)) / n
+        bar = max(3, slot * (0.56 if n == 7 else 0.66))
         for i, d in enumerate(days):
-            v = stats["days"].get(d, {}).get(k, 0)
-            bar_h = max(2, int((h - 16 * sk) * v / max_value))
-            x = i * slot_w + slot_w // 4
-            rounded_rect(chart, x, h - 14 * sk - bar_h, x + slot_w // 2, h - 14 * sk, 3,
-                        fill=ACCENT if i == 6 else mix(CARD, ACCENT, 0.55),
-                        outline="")
-            chart.create_text(x + slot_w // 4, h - 5 * sk, text=time.strftime(
-                "%a", time.strptime(d, "%Y-%m-%d"))[:2], fill=FAINT, font=("Segoe UI", 7))
-    bottom_row = tk.Frame(o, bg=BG)
-    bottom_row.pack(fill="x", pady=(12, 0))
-    button(bottom_row, "Close", ACCENT, o.destroy, width_px=96, height_px=36).pack(side="right")
+            bx = cx1 + int(30 * sk) + i * slot + (slot - bar) / 2
+            top_y = base
+            parts = [(k, seconds(d, k)) for k in accounts if seconds(d, k) > 0]
+            for j, (k, v) in enumerate(parts):
+                hgt = max(2, v * scale)
+                colour = account_colour(k)
+                last = j == len(parts) - 1
+                if last:
+                    rounded_rect(c, bx, top_y - hgt, bx + bar, top_y + min(4, hgt),
+                                 min(int(5 * sk), bar / 2), fill=colour, outline="", tags=f"d{i}")
+                    c.create_rectangle(bx, top_y - min(4, hgt) / 2, bx + bar, top_y,
+                                       fill=colour, outline="", tags=f"d{i}")
+                else:
+                    c.create_rectangle(bx, top_y - hgt, bx + bar, top_y, fill=colour,
+                                       outline="", tags=f"d{i}")
+                top_y -= hgt
+            if not parts:
+                c.create_line(bx, base - 1, bx + bar, base - 1, fill=BORDER, width=2)
+            t = time.strptime(d, "%Y-%m-%d")
+            label = (time.strftime("%a", t)[:2] if n == 7 else
+                     (str(t.tm_mday) if (n - 1 - i) % 5 == 0 else ""))
+            if label:
+                c.create_text(bx + bar / 2, base + int(13 * sk), text=label, font=(
+                    "Segoe UI", 8, "bold" if d == today_key else "normal"),
+                    fill=TEXT if d == today_key else FAINT)
+            # the area of the whole day, for the box with its times
+            view["slots"].append((bx - (slot - bar) / 2, bx + bar + (slot - bar) / 2,
+                                  y + 4, base + int(20 * sk), d, bx + bar / 2, top_y))
+        y += ch + int(22 * sk)
+        # accounts
+        c.create_text(pad, y, text="Accounts", anchor="nw", fill=TEXT,
+                      font=("Segoe UI", 11, "bold"))
+        y += int(26 * sk)
+        if not accounts:
+            c.create_text(pad, y, text="No accounts yet.", anchor="nw", fill=MUTED,
+                          font=("Segoe UI", 9))
+            y += int(30 * sk)
+        ranked = sorted(accounts, key=lambda k: -sum(seconds(d, k) for d in days))
+        best = max([sum(seconds(d, k) for d in days) for k in accounts] + [1])
+        rh = int(64 * sk)
+        c.images = []
+        for k in ranked:
+            period_k = sum(seconds(d, k) for d in days)
+            rounded_rect(c, pad, y, w - pad, y + rh, int(14 * sk), fill=CARD, outline=BORDER)
+            d_ = int(36 * sk)
+            ax, ay = pad + int(14 * sk), y + rh / 2
+            colour = account_colour(k)
+            picture = small_avatar(k, d_ - 2)
+            c.create_oval(ax, ay - d_ / 2, ax + d_, ay + d_ / 2, outline="",
+                          fill=mix(CARD, colour, 0.35) if picture else colour)
+            if picture:
+                c.create_image(ax + d_ / 2, ay, image=picture)
+                c.images.append(picture)
+            else:
+                c.create_text(ax + d_ / 2, ay, text=k[0].upper(), fill="white",
+                              font=("Segoe UI", 11, "bold"))
+            if k in in_game.values():
+                c.create_oval(ax - 2, ay - d_ / 2 - 2, ax + d_ + 2, ay + d_ / 2 + 2,
+                              outline=GREEN, width=2)
+            nx = ax + d_ + int(12 * sk)
+            c.create_text(nx, ay - int(10 * sk), text=k, anchor="w", fill=TEXT,
+                          font=("Segoe UI", 10, "bold"))
+            right = w - pad - int(14 * sk)
+            c.create_text(right, ay - int(10 * sk), text=format_time(period_k), anchor="e",
+                          fill=TEXT if period_k else FAINT, font=("Segoe UI", 10, "bold"))
+            # share of the period, in the account's colour
+            by = ay + int(10 * sk)
+            c.create_line(nx, by, right, by, fill=mix(CARD, BORDER, 0.9),
+                          width=int(5 * sk), capstyle="round")
+            if period_k:
+                c.create_line(nx, by, nx + max(int(5 * sk), (right - nx) * period_k / best), by,
+                              fill=colour, width=int(5 * sk), capstyle="round")
+            note = f"today {format_time(seconds(today_key, k))}  ·  all {format_time(stats['total'].get(k, 0))}"
+            c.create_text(right - int(70 * sk), ay - int(10 * sk), text=note, anchor="e",
+                          fill=MUTED, font=("Segoe UI", 8))
+            y += rh + int(8 * sk)
+        y += int(10 * sk)
+        c.configure(scrollregion=(0, 0, w, y))
+        c.yview_moveto(top / max(1, y))
+
+    def tip(day, x, top_y):
+        """Small box above a day: date and the time of every account."""
+        c.delete("tip")
+        rows = [(k, stats["days"].get(day, {}).get(k, 0)) for k in accounts]
+        rows = [(k, v) for k, v in rows if v > 0]
+        t = time.strptime(day, "%Y-%m-%d")
+        title_text = time.strftime("%A %d %b", t)
+        lines = [title_text] + ([f"{k}: {format_time(v)}" for k, v in rows] or ["Nobody played"])
+        f = ("Segoe UI", 8)
+        tw = max(int(c.tk.call("font", "measure", f, l)) for l in lines) + int(30 * sk)
+        lh = int(16 * sk)
+        th = lh * len(lines) + int(12 * sk)
+        bx = max(int(10 * sk), min(view["width"] - tw - int(10 * sk), x - tw / 2))
+        by = max(c.canvasy(0) + 4, top_y - th - int(8 * sk))
+        rounded_rect(c, bx, by, bx + tw, by + th, int(8 * sk), fill=BORDER, outline="",
+                     tags="tip")
+        for i, line in enumerate(lines):
+            ly = by + int(6 * sk) + i * lh + lh / 2
+            lx = bx + int(10 * sk)
+            if i:
+                c.create_oval(lx, ly - 3, lx + 6, ly + 3, fill=account_colour(rows[i - 1][0])
+                              if rows else MUTED, outline="", tags="tip")
+                lx += int(12 * sk)
+            c.create_text(lx, ly, text=line, anchor="w", fill=TEXT if i else TEXT_2,
+                          font=("Segoe UI", 8, "bold" if not i else "normal"), tags="tip")
+
+    def pointer(e):
+        """Show the day under the mouse. The box is redrawn only when the day changes, so
+        it can never flicker in a loop (it covers part of the chart)."""
+        x, y = c.canvasx(e.x), c.canvasy(e.y)
+        found = None
+        for x1, x2, y1, y2, d, bx, top_y in view.get("slots", ()):
+            if x1 <= x < x2 and y1 <= y <= y2:
+                found = (d, bx, top_y)
+                break
+        if found == view["hover"]:
+            return
+        view["hover"] = found
+        c.delete("tip")
+        if found:
+            tip(*found)
+
+    def leave(_e):
+        view["hover"] = None
+        c.delete("tip")
+
+    def choose(period):
+        if period != view["period"]:
+            view["period"] = period
+            view["width"] = 0
+            draw()
+
+    c.bind("<Configure>", draw)
+    c.bind("<Motion>", pointer)
+    c.bind("<Leave>", leave)
+    o.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120, "units"))
     o.bind("<Escape>", lambda e: o.destroy())
-    o.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - o.winfo_reqwidth()) // 2
-    y = max(0, root.winfo_rooty() + (root.winfo_height() - o.winfo_reqheight()) // 2)
-    o.geometry(f"+{max(0, x)}+{y}")
-    dark_title_bar(o)
 
 
 # ---------- Favourite games
@@ -2672,6 +3003,7 @@ def ordered_accounts():
     return order + sorted((k for k in names if k not in order), key=str.lower)
 
 
+@functools.lru_cache(maxsize=16384)  # the same colours are mixed again on every redraw
 def mix(k1, k2, t):
     """Colour between k1 and k2 (t = 0..1)."""
     a = [int(k1[i:i + 2], 16) for i in (1, 3, 5)]
@@ -2679,6 +3011,32 @@ def mix(k1, k2, t):
     t = min(1.0, max(0.0, t))
     return "#" + "".join(f"{max(0, min(255, round(a[i] + (b[i] - a[i]) * t))):02x}"
                          for i in range(3))
+
+
+def throttled(widget, func, ms=30):
+    """Handler that runs func at most every `ms` milliseconds, and once more at the end.
+    Used for <Configure>, so resizing the window does not redraw everything on every pixel."""
+    state = {"last": 0.0, "job": None}
+
+    def later():
+        state["job"] = None
+        state["last"] = time.monotonic()
+        try:
+            func()
+        except tk.TclError:
+            pass
+
+    def handler(_e=None):
+        if state["job"] is not None:
+            return
+        wait = ms / 1000 - (time.monotonic() - state["last"])
+        if wait <= 0:
+            state["last"] = time.monotonic()
+            func()
+        else:
+            state["job"] = widget.after(int(wait * 1000) + 1, later)
+
+    return handler
 
 
 class Badge(tk.Canvas):
@@ -2726,38 +3084,99 @@ def draggable(widget, name, skip=()):
         draggable(child, name, skip)
 
 
+def tile_ghost(name, w, h, sk):
+    """A floating copy of an account tile (card, colour band, avatar, name, Play button)."""
+    key = "#010203"  # drawn see-through where the corners are rounded (Windows)
+    g = tk.Toplevel(root, bg=key)
+    g.overrideredirect(True)
+    try:
+        g.attributes("-topmost", True)
+        g.attributes("-alpha", 0.95)
+        g.attributes("-transparentcolor", key)
+    except tk.TclError:
+        pass
+    m = int(18 * sk)  # room around the tile for its soft glow
+    g.margin = m
+    cv = tk.Canvas(g, width=w + 2 * m, height=h + 2 * m, bg=key, highlightthickness=0)
+    cv.pack()
+    colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
+    rr, band_h, d = int(15 * sk), int(78 * sk), int(78 * sk)
+    rounded_rect(cv, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="")
+    band_top = mix(CARD, colour, 0.62)
+    for y in range(1, band_h + int(20 * sk), 3):
+        t = y / (band_h + 20 * sk)
+        inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2)) if y < rr else 0
+        cv.create_line(1 + inset, y, w - 1 - inset, y, width=3, fill=mix(band_top, CARD, t ** 1.4))
+    rounded_rect(cv, 1, 1, w - 1, h - 1, rr, fill="", outline=ACCENT, width=2)
+    cx, cy = w / 2, band_h
+    cv.create_oval(cx - d / 2 - 5, cy - d / 2 - 5, cx + d / 2 + 5, cy + d / 2 + 5, fill=CARD,
+                   outline="")
+    image = small_avatar(name, d)
+    cv.create_oval(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2, outline="",
+                   fill=mix(CARD, colour, 0.35) if image else colour)
+    if image:
+        cv.create_image(cx, cy, image=image)
+        cv.image = image
+    else:
+        cv.create_text(cx, cy, text=name[0].upper(), fill="white", font=("Segoe UI", 24, "bold"))
+    cv.create_text(cx, cy + d / 2 + int(18 * sk), text=name if len(name) <= 14 else name[:13] + "…",
+                   fill=TEXT, font=("Segoe UI", 13, "bold"))
+    nick = account_profile(name).get("name", "")
+    cv.create_text(cx, cy + d / 2 + int(38 * sk), fill=TEXT_2 if nick else MUTED,
+                   text="@" + nick[:18] if nick else "Not played yet", font=("Segoe UI", 9))
+    bx1, bx2, by2 = int(14 * sk), w - int(14 * sk), h - int(12 * sk)
+    rounded_rect(cv, bx1, by2 - int(38 * sk), bx2, by2, int(12 * sk), fill=GREEN, outline="")
+    cv.create_text(w / 2, by2 - int(19 * sk), text="▶  Play", fill="white",
+                   font=("Segoe UI", 10, "bold"))
+    cv.move("all", m, m)
+    for i in range(m, 0, -1):  # glow: rings from the outside in, getting stronger
+        k = (1 - i / m) ** 2.2
+        rounded_rect(cv, m - i, m - i, w + m + i, h + m + i, rr + i,
+                     fill=mix(BG, ACCENT, 0.05 + 0.4 * k), outline="", tags="glow")
+    cv.tag_lower("glow")
+    return g
+
+
 def drag_press(e, name):
     dragging.clear()
     dragging.update(name=name, start=(e.x_root, e.y_root), active=False, target=None)
+    for n, c in account_cards:
+        if n == name:
+            dragging["offset"] = (e.x_root - c.winfo_rootx(), e.y_root - c.winfo_rooty())
 
 
 def drag_begin():
     name = dragging["name"]
     dragging["active"] = True
     sk = root.winfo_fpixels("1i") / 96
-    # a small floating copy of the account follows the mouse
-    ghost = tk.Toplevel(root, bg=ACCENT)
-    ghost.overrideredirect(True)
-    try:
-        ghost.attributes("-alpha", 0.92)
-        ghost.attributes("-topmost", True)
-    except tk.TclError:
-        pass
-    body = tk.Frame(ghost, bg=CARD, padx=int(12 * sk), pady=int(8 * sk))
-    body.pack(padx=2, pady=2)
-    d = int(26 * sk)
-    colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
-    dot = tk.Canvas(body, width=d, height=d, bg=CARD, highlightthickness=0)
-    dot.create_oval(1, 1, d - 1, d - 1, fill=colour, outline="")
-    dot.create_text(d // 2, d // 2, text=name[0].upper(), fill="white",
-                    font=("Segoe UI", 9, "bold"))
-    dot.pack(side="left")
-    tk.Label(body, text=name, bg=CARD, fg=TEXT, font=("Segoe UI", 10, "bold")).pack(
-        side="left", padx=(8, 0))
-    dragging["ghost"] = ghost
+    tile = next(c for n, c in account_cards if n == name)
+    w, h = tile.winfo_width(), tile.winfo_height()
+    ghost = tile_ghost(name, w, h, sk)
+    x, y = tile.winfo_rootx(), tile.winfo_rooty()
+    m = ghost.margin
+    ghost.geometry(f"{w + 2 * m}x{h + 2 * m}+{x - m}+{y - m}")
+    dragging.update(ghost=ghost, tile=tile, margin=m, pos=[float(x - m), float(y - m)],
+                    aim=[float(x - m), float(y - m)])
+    tile.set_dragged(True)
     for n, c in account_cards:
         if n == name:
             c.set_outline(BORDER_HOVER)
+
+    def follow():
+        """The tile glides after the mouse a little behind it, so it feels carried."""
+        if not dragging.get("ghost") is ghost:
+            return
+        pos, aim = dragging["pos"], dragging["aim"]
+        pos[0] += (aim[0] - pos[0]) * 0.38
+        pos[1] += (aim[1] - pos[1]) * 0.38
+        try:
+            ghost.geometry(f"+{int(pos[0])}+{int(pos[1])}")
+            ghost.lift()
+        except tk.TclError:
+            return
+        root.after(8, follow)
+
+    follow()
     status.set(f"Drop {name} on the place where it should go.")
 
 
@@ -2769,7 +3188,9 @@ def drag_move(e):
         if abs(e.x_root - sx) + abs(e.y_root - sy) < 8:
             return
         drag_begin()
-    dragging["ghost"].geometry(f"+{e.x_root + 14}+{e.y_root + 10}")
+    ox, oy = dragging.get("offset", (0, 0))
+    m = dragging["margin"]
+    dragging["aim"][:] = [e.x_root - ox - m, e.y_root - oy - m]
     grid_frame = account_grid[0] or account_list
     x = e.x_root - grid_frame.winfo_rootx()
     y = e.y_root - grid_frame.winfo_rooty()
@@ -2790,19 +3211,48 @@ def drag_drop(e):
     if not dragging:
         return
     active, name, target = dragging.get("active"), dragging["name"], dragging.get("target")
-    if dragging.get("ghost"):
-        dragging["ghost"].destroy()
+    ghost, tile, pos = dragging.get("ghost"), dragging.get("tile"), dragging.get("pos")
+    m = dragging.get("margin", 0)
     dragging.clear()
     if not active:
         return  # just a click
     names = [n for n, _ in account_cards]
-    if target is not None and name in names:
-        names.remove(name)
-        names.insert(target, name)
-    settings["order"] = names
-    save_settings(settings)
-    status.set("Order saved: it is used when arranging and launching games.")
-    refresh()
+    new_names = list(names)
+    if target is not None and name in new_names:
+        new_names.remove(name)
+        new_names.insert(target, name)
+
+    def finish():
+        try:
+            if ghost:
+                ghost.destroy()
+        except tk.TclError:
+            pass
+        if new_names != names:
+            settings["order"] = new_names
+            save_settings(settings)
+            status.set("Order saved: it is used when arranging and launching games.")
+        else:
+            status.set("Keep this window open while you play.")
+        refresh()
+
+    # the tile glides into the slot where it was dropped, then the order is applied
+    slot = account_cards[target][1] if target is not None else tile
+    try:
+        x0, y0 = pos
+        x1, y1 = slot.winfo_rootx() - m, slot.winfo_rooty() - m
+    except (tk.TclError, TypeError):
+        finish()
+        return
+
+    def step(t):
+        try:
+            ghost.geometry(f"+{int(x0 + (x1 - x0) * t)}+{int(y0 + (y1 - y0) * t)}")
+            ghost.attributes("-alpha", 0.95 - 0.1 * t)
+        except tk.TclError:
+            pass
+
+    animate(180, step, finish)
 
 
 class Scrollbar(tk.Canvas):
@@ -2915,10 +3365,8 @@ def account_tile(parent, name, index, sk):
     chip = mix("#000000", BG, 0.55)
     shown_name = name if len(name) <= 14 else name[:13] + "…"
     nick = account_profile(name).get("name", "")
-    if nick and nick.lower() != name.lower():
+    if nick:  # always the real Roblox username, also when it equals the account's name
         nick_txt, nick_fg = "@" + (nick if len(nick) <= 18 else nick[:17] + "…"), TEXT_2
-    elif nick:
-        nick_txt, nick_fg = "Roblox account", MUTED
     else:
         nick_txt, nick_fg = "Not played yet", MUTED
     name_id = c.create_text(0, 0, text=shown_name, fill=TEXT, font=("Segoe UI", 13, "bold"))
@@ -2976,10 +3424,10 @@ def account_tile(parent, name, index, sk):
         c.delete("bg")
         rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="", tags="bg")
         # colour band that fades into the card, following the rounded top corners
-        for y in range(1, band_h + int(20 * sk), 2):
+        for y in range(1, band_h + int(20 * sk), 3):
             t = y / (band_h + 20 * sk)
             inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2)) if y < rr else 0
-            c.create_line(1 + inset, y, w - 1 - inset, y, width=2, tags="bg",
+            c.create_line(1 + inset, y, w - 1 - inset, y, width=3, tags="bg",
                           fill=mix(band_top, CARD, t ** 1.4))
         cx, cy = w / 2, band_h
         geo["cx"], geo["cy"] = cx, cy
@@ -3020,7 +3468,7 @@ def account_tile(parent, name, index, sk):
         stretch_button(play_btn, mode["width"], *looks[mode["now"]], press)
 
     ring_id = c.create_oval(0, 0, 1, 1, outline=CARD, width=max(3, int(3 * sk)))
-    c.bind("<Configure>", draw)
+    c.bind("<Configure>", throttled(c, draw))
     c.tag_bind("remove", "<Enter>", lambda e: ([fade_colour(c, i, RED) for i in
                                                 c.find_withtag("remove_bg")],
                                                c.configure(cursor="hand2")))
@@ -3057,8 +3505,24 @@ def account_tile(parent, name, index, sk):
             if mode["width"]:
                 stretch_button(play_btn, mode["width"], *looks[new], press, force=True)
 
+    def set_dragged(on):
+        """While the tile is carried it leaves an empty dashed slot behind."""
+        c.delete("hole")
+        c.itemconfigure(play_id, state="hidden" if on else "normal")
+        if on:
+            w_ = c.winfo_width()
+            rounded_rect(c, 1, 1, w_ - 1, h - 1, rr, fill=mix(BG, CARD, 0.55),
+                         outline=mix(BORDER_HOVER, ACCENT, 0.4), dash=(5, 4), tags="hole")
+            r_ = d // 2 + 4
+            c.create_oval(w_ / 2 - r_, band_h - r_, w_ / 2 + r_, band_h + r_, outline=mix(
+                CARD, colour, 0.55), dash=(3, 4), width=2, tags="hole")
+            c.create_text(w_ / 2, band_h + d / 2 + int(24 * sk), text=shown_name,
+                          fill=mix(CARD, MUTED, 0.6), font=("Segoe UI", 12, "bold"), tags="hole")
+            c.tag_raise("hole")
+
     c.set_outline = set_outline
     c.set_mode = set_mode
+    c.set_dragged = set_dragged
     for w in (c, play_holder, play_btn):
         w.bind("<Enter>", lambda e: c.after_idle(hover_check), add="+")
         w.bind("<Leave>", lambda e: c.after_idle(hover_check), add="+")
@@ -3296,14 +3760,33 @@ def group_tile(parent, name, g, sk):
 
     subtitle = CanvasText(c, sub_id, layout_row)
 
-    def draw(_e=None):
+    def settle():
+        look["job"] = None
+        try:
+            draw(final=True)
+        except tk.TclError:  # the tile is gone already
+            pass
+
+    def draw(_e=None, final=False):
         w = c.winfo_width()
         if w < 20:
             return
         look["w"] = w
         c.delete("bg")
         rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="", tags="bg")
-        cover = cover_picture(icon_file, w - 2, cover_h, rr, keep=True) if icon_file else None
+        cover = None
+        if icon_file:
+            # making the cover for a new width takes a moment: while the window is being
+            # resized the previous one stays, and the right one is made when it stops
+            cover = cover_picture(icon_file, w - 2, cover_h, rr, keep=True,
+                                  only_cached=bool(look.get("cover")) and not final)
+            if cover:
+                look["cover"] = cover
+            else:
+                cover = look.get("cover")
+                if look.get("job"):
+                    c.after_cancel(look["job"])
+                look["job"] = c.after(160, settle)
         if cover:
             c.create_image(1 + (w - 2) // 2, 1, image=cover, anchor="n", tags="bg")
             c.cover = cover
@@ -3342,7 +3825,7 @@ def group_tile(parent, name, g, sk):
             memory["state"] = None  # rebuild the button at the new width
             show_states()
 
-    c.bind("<Configure>", draw)
+    c.bind("<Configure>", throttled(c, draw))
     c.pictures = pictures
     for tag, colour, action in (("remove", RED, lambda: remove_group(name)),
                                 ("edit", ACCENT, lambda: edit_group(name))):
@@ -3406,65 +3889,96 @@ def set_clicker_enabled(v):
 # Add-ons: extra tools that can be turned on. A new add-on is one more entry here:
 # its setting (on/off), how it looks, and the panel shown while it is on.
 ADDONS = [
-    {"setting": "clicker_enabled", "glyph": "➤", "colour": "VIOLET",
+    {"setting": "clicker_enabled", "icon": "clicker", "glyph": "➤", "colour": "VIOLET",
      "title": "Auto clicker",
      "text": "Clicks for you, only over Roblox windows. F6 starts and stops it.",
      "note": "Use at your own risk: many games do not allow auto clickers.",
      "toggle": lambda v: set_clicker_enabled(v),
-     "panel": lambda sk: clicker_card(sk)},
+     "panel": lambda sk, parent, card_canvas: clicker_controls(sk, parent, card_canvas),
+     "panel_height": 60},
 ]
 
 
+AMBER = "#f5a524"
+
+
 def addon_card(sk, addon):
-    colour = globals().get(addon["colour"], ACCENT)
     enabled = bool(settings.get(addon["setting"]))
-    c, inner, hook_hover = card(account_list, height_px=86)
+    extra = addon.get("panel_height", 0) if enabled and addon.get("panel") else 0
+    c, inner, hook_hover = card(account_list, height_px=128 + extra, radius=26)
     c.pack(fill="x", pady=5)
-    d = int(44 * sk)
-    icon = tk.Canvas(inner, width=d, height=d, bg=CARD, highlightthickness=0)
-    rounded_rect(icon, 1, 1, d - 1, d - 1, int(d * 0.34),
-                 fill=mix(CARD, colour, 0.35 if enabled else 0.18), outline="")
-    icon.create_text(d // 2, d // 2, text=addon["glyph"], fill=colour,
-                     font=("Segoe UI Symbol", 16))
-    icon.pack(side="left")
-    toggle_switch(inner, enabled, addon["toggle"]).pack(side="right", padx=(10, 0))
-    txt = tk.Frame(inner, bg=CARD)
-    txt.pack(side="left", padx=12, fill="x", expand=True)
+    c.set_outline(mix(BORDER, ACCENT, 0.55) if enabled else BORDER)
+    head_row = tk.Frame(inner, bg=CARD)
+    head_row.pack(fill="x")
+    d = int(50 * sk)
+    picture = icon_picture(addon["icon"], d, CARD, 1.0 if enabled else 0.6)
+    icon = tk.Label(head_row, image=picture, bg=CARD, bd=0)
+    icon.picture = picture  # keep a reference
+    icon.pack(side="left", anchor="n", pady=(int(2 * sk), 0))
+    toggle_switch(head_row, enabled, addon["toggle"]).pack(side="right", padx=(10, 0), anchor="n",
+                                                         pady=(int(4 * sk), 0))
+    txt = tk.Frame(head_row, bg=CARD)
+    txt.pack(side="left", padx=(14, 0), fill="x", expand=True)
     top = tk.Frame(txt, bg=CARD)
     top.pack(anchor="w")
     tk.Label(top, text=addon["title"], bg=CARD, fg=TEXT,
-             font=("Segoe UI", 11, "bold")).pack(side="left")
-    tk.Label(top, text="ON" if enabled else "OFF", bg=CARD,
-             fg=GREEN if enabled else FAINT, font=("Segoe UI", 8, "bold")).pack(
-        side="left", padx=(8, 0))
-    tk.Label(txt, text=addon["text"], bg=CARD, fg=MUTED, font=("Segoe UI", 9),
-             justify="left", wraplength=int(260 * sk)).pack(anchor="w")
+             font=("Segoe UI", 12, "bold")).pack(side="left")
+    pw, ph = int(36 * sk), int(17 * sk)
+    pill = tk.Canvas(top, width=pw, height=ph, bg=CARD, highlightthickness=0)
+    colour = GREEN if enabled else FAINT
+    rounded_rect(pill, 0, 0, pw - 1, ph - 1, ph // 2, fill=mix(CARD, colour, 0.2 if enabled else 0.12),
+                 outline="")
+    pill.create_text(pw // 2, ph // 2, text="ON" if enabled else "OFF", fill=colour,
+                     font=("Segoe UI", 7, "bold"))
+    pill.pack(side="left", padx=(9, 0))
+    tk.Label(txt, text=addon["text"], bg=CARD, fg=TEXT_2, font=("Segoe UI", 9),
+             justify="left", wraplength=int(250 * sk)).pack(anchor="w", pady=(2, 0))
     if addon.get("note"):
-        tk.Label(txt, text=addon["note"], bg=CARD, fg=FAINT, font=("Segoe UI", 8),
-                 justify="left", wraplength=int(260 * sk)).pack(anchor="w")
+        tint = mix(CARD, AMBER, 0.1)
+        box, note = tint_box(txt, tint, outline=mix(CARD, AMBER, 0.22), radius=14, padx=11, pady=6)
+        box.pack(anchor="w", fill="x", pady=(7, 0))
+        tk.Label(note, text="⚠", bg=tint, fg=AMBER, font=("Segoe UI Symbol", 8)).pack(
+            side="left", anchor="n", padx=(0, 6))
+        tk.Label(note, text=addon["note"], bg=tint, fg=TEXT_2, font=("Segoe UI", 8),
+                 justify="left", wraplength=int(225 * sk)).pack(side="left")
+    if extra:
+        tk.Frame(inner, bg=mix(CARD, BORDER, 0.8), height=1).pack(fill="x", pady=(int(10 * sk), 0))
+        addon["panel"](sk, tk.Frame(inner, bg=CARD), c)
     hook_hover(inner)
 
 
 def addons_view(sk):
-    tk.Label(account_list, text="Extra tools for Multi Roblox. Turn on the ones you want.",
-             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=2, pady=(0, 4))
+    on = sum(bool(settings.get(a["setting"])) for a in ADDONS)
+    head = tk.Frame(account_list, bg=BG)
+    head.pack(fill="x", padx=2, pady=(0, 4))
+    tk.Label(head, text="Extra tools for Multi Roblox. Turn on the ones you want.", bg=BG,
+             fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+    tk.Label(head, text=f"{on} of {len(ADDONS)} on", bg=BG, fg=GREEN if on else FAINT,
+             font=("Segoe UI", 8, "bold")).pack(side="right")
     for addon in ADDONS:
         addon_card(sk, addon)
-        if settings.get(addon["setting"]) and addon.get("panel"):
-            addon["panel"](sk)
-    soon = tk.Canvas(account_list, height=int(56 * sk), bg=BG, highlightthickness=0)
-    soon.pack(fill="x", pady=(10, 5))
+    hh = int(78 * sk)
+    soon = tk.Canvas(account_list, height=hh, bg=BG, highlightthickness=0)
+    soon.pack(fill="x", pady=(12, 5))
 
     def draw_soon(_e=None):
         w = soon.winfo_width()
         if w < 20:
             return
         soon.delete("all")
-        hh = int(56 * sk)
-        rounded_rect(soon, 2, 2, w - 2, hh - 2, int(15 * sk), fill=BG, outline=BORDER_HOVER,
-                     dash=(4, 4))
-        soon.create_text(w / 2, hh / 2, text="✦  More add-ons are coming", fill=FAINT,
-                         font=("Segoe UI", 9, "bold"))
+        rounded_rect(soon, 2, 2, w - 2, hh - 2, int(26 * sk), fill=mix(BG, CARD, 0.35),
+                     outline=BORDER_HOVER, dash=(4, 4))
+        cy = hh / 2 - int(9 * sk)
+        r_ = int(11 * sk)
+        soon.create_oval(w / 2 - r_, cy - r_, w / 2 + r_, cy + r_, outline=FAINT, width=2)
+        soon.create_line(w / 2 - r_ * 0.5, cy, w / 2 + r_ * 0.5, cy, fill=FAINT, width=2,
+                         capstyle="round")
+        soon.create_line(w / 2, cy - r_ * 0.5, w / 2, cy + r_ * 0.5, fill=FAINT, width=2,
+                         capstyle="round")
+        soon.create_text(w / 2, hh / 2 + int(15 * sk), text="More add-ons are coming",
+                         fill=TEXT_2, font=("Segoe UI", 9, "bold"))
+        soon.create_text(w / 2, hh / 2 + int(30 * sk), text="New tools will show up here after updates.",
+                         fill=MUTED, font=("Segoe UI", 8))
 
     soon.bind("<Configure>", draw_soon)
 
@@ -4676,30 +5190,17 @@ def clicker_text():
 clicker_view = {}
 
 
-def clicker_card(sk):
-    section_header("AUTO CLICKER", "Speed", clicker_settings, first=True, glyph="➤", colour=VIOLET)
-    c, inner, hook_hover = card(account_list, height_px=68)
-    c.pack(fill="x", pady=5)
-    d = int(40 * sk)
-    icon = tk.Canvas(inner, width=d, height=d, bg=CARD, highlightthickness=0)
-    icon_bg = rounded_rect(icon, 1, 1, d - 1, d - 1, int(d * 0.34), fill=mix(CARD, VIOLET, 0.22),
-                           outline="")
-    icon_glyph = icon.create_text(d // 2, d // 2, text="➤", fill=VIOLET,
-                                  font=("Segoe UI Symbol", 15))
-    icon.pack(side="left")
-    slot = tk.Frame(inner, bg=CARD)
+def clicker_controls(sk, parent, card_canvas):
+    """The auto clicker's settings, shown inside its add-on card while it is on."""
+    parent.pack(fill="x", pady=(int(10 * sk), 0))
+    subtitle = tk.Label(parent, text=clicker_text(), bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+    slot = tk.Frame(parent, bg=CARD)
     slot.pack(side="right")
-    txt = tk.Frame(inner, bg=CARD)
-    txt.pack(side="left", padx=12)
-    title_text = tk.Label(txt, text="Auto clicker", bg=CARD, fg=TEXT,
-                     font=("Segoe UI", 12, "bold"))
-    title_text.pack(anchor="w")
-    subtitle = tk.Label(txt, text=clicker_text(), bg=CARD, fg=MUTED, font=("Segoe UI", 9))
-    subtitle.pack(anchor="w")
+    button(parent, "Speed", BORDER, clicker_settings, width_px=74, height_px=34, round_=17).pack(
+        side="right", padx=(0, 8))
+    subtitle.pack(side="left")
     clicker_view.clear()
-    clicker_view.update(c=c, icon=icon, bg=icon_bg, glyph=icon_glyph, slot=slot,
-                        subtitle=subtitle, title=title_text, state=None)
-    hook_hover(inner)
+    clicker_view.update(c=card_canvas, slot=slot, subtitle=subtitle, state=None)
     show_clicker()
 
 
@@ -4714,11 +5215,8 @@ def show_clicker():
             for w in v["slot"].winfo_children():
                 w.destroy()
             button(v["slot"], "■  Stop" if on else "▶  Start", RED if on else GREEN,
-                     toggle_clicker, width_px=96, height_px=34).pack()
-            v["icon"].itemconfigure(v["bg"], fill=mix(CARD, GREEN if on else VIOLET, 0.22))
-            v["icon"].itemconfigure(v["glyph"], fill=GREEN if on else VIOLET)
-            v["c"].set_outline(mix(BORDER, GREEN, 0.5) if on else BORDER)
-            v["title"].configure(text="Auto clicker  ·  ON" if on else "Auto clicker")
+                   toggle_clicker, width_px=96, height_px=34, round_=17).pack()
+            v["c"].set_outline(mix(BORDER, GREEN, 0.5) if on else mix(BORDER, ACCENT, 0.55))
         v["subtitle"].configure(text=clicker_text())
     except tk.TclError:
         pass
@@ -4731,50 +5229,119 @@ def clicker_loop():
 
 def clicker_settings():
     sk = root.winfo_fpixels("1i") / 96
-    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(22 * sk))
     d.title("Auto clicker speed")
     d.resizable(False, False)
     d.transient(root)
-    tk.Label(d, text="Auto clicker speed", bg=BG, fg=TEXT,
+    head = tk.Frame(d, bg=BG)
+    head.pack(fill="x")
+    picture = icon_picture("clicker", int(44 * sk), BG, 1.0)
+    logo = tk.Label(head, image=picture, bg=BG, bd=0)
+    logo.picture = picture  # keep a reference
+    logo.pack(side="left")
+    titles = tk.Frame(head, bg=BG)
+    titles.pack(side="left", padx=(14, 0))
+    tk.Label(titles, text="Auto clicker speed", bg=BG, fg=TEXT,
              font=("Segoe UI", 15, "bold")).pack(anchor="w")
-    tk.Label(d, text="Clicks where your mouse is, only while it is over a Roblox game.",
-             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
-    tk.Label(d, text="CLICK EVERY (MILLISECONDS)", bg=BG, fg=MUTED,
-             font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 4))
-    f_ms = Field(d, "100", width=30)
+    tk.Label(titles, text="How fast it clicks while the mouse is over a Roblox game.", bg=BG,
+             fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", pady=(1, 0))
+
+    # speed: big reading, the number of milliseconds and the quick presets
+    box, speed = panel(d, 420, padx=18, pady=14, radius=26)
+    box.pack(fill="x", pady=(16, 0))
+    top = tk.Frame(speed, bg=CARD)
+    top.pack(fill="x")
+    reading = tk.Frame(top, bg=CARD)
+    reading.pack(side="left")
+    big = tk.Label(reading, bg=CARD, fg=TEXT, font=("Segoe UI", 28, "bold"))
+    big.pack(side="left")
+    unit = tk.Label(reading, bg=CARD, fg=MUTED, font=("Segoe UI", 10))
+    unit.pack(side="left", padx=(8, 0), pady=(10, 0))
+    tk.Label(top, text="ms", bg=CARD, fg=MUTED, font=("Segoe UI", 10, "bold")).pack(
+        side="right", padx=(8, 0), pady=(8, 0))
+    f_ms = Field(top, "100", width=7)
+    f_ms.configure(bg=BG)
+    f_ms._radius = 20
     f_ms._focus_in()
     f_ms.insert(0, str(settings.get("clicker_ms") or 100))
-    f_ms.pack(fill="x", ipady=6)
-    preview = tk.Label(d, bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"))
-    preview.pack(anchor="w", pady=(6, 0))
+    f_ms.pack(side="right", ipady=4, pady=(4, 0))
+    tk.Label(speed, text="milliseconds between clicks", bg=CARD, fg=FAINT,
+             font=("Segoe UI", 8)).pack(anchor="e", pady=(2, 0))
+    row_frame = tk.Frame(speed, bg=CARD)
+    row_frame.pack(fill="x", pady=(10, 0))
+    shown = {"preset": None}
+
+    def set_ms(m):
+        tk.Entry.delete(f_ms, 0, "end")
+        f_ms.insert(0, str(m))
+        refresh_preview()
+
+    def draw_presets(active):
+        if shown["preset"] == active and row_frame.winfo_children():
+            return
+        shown["preset"] = active
+        for w in row_frame.winfo_children():
+            w.destroy()
+        for name, ms in PRESETS:
+            button(row_frame, name, ACCENT if ms == active else BORDER,
+                   lambda m=ms: set_ms(m), width_px=88, height_px=32, round_=16).pack(
+                side="left", padx=(0, 6))
 
     def refresh_preview(_e=None):
         ms = f_ms.get().strip()
-        preview.configure(text=per_second(int(ms)) if ms.isdigit() and int(ms) > 0 else "")
+        valid = ms.isdigit() and int(ms) > 0
+        if valid and int(ms) < 1000:
+            big.configure(text=f"{1000 / int(ms):.0f}")
+            unit.configure(text="clicks per second")
+        elif valid:
+            big.configure(text=f"{int(ms) / 1000:g} s")
+            unit.configure(text="between clicks")
+        else:
+            big.configure(text="–")
+            unit.configure(text="enter a number")
+        draw_presets(int(ms) if valid else None)
 
     f_ms.bind("<KeyRelease>", refresh_preview)
     refresh_preview()
-    row_frame = tk.Frame(d, bg=BG)
-    row_frame.pack(fill="x", pady=(10, 0))
-    for name, ms in PRESETS:
-        button(row_frame, name, BORDER,
-                 lambda m=ms: (tk.Entry.delete(f_ms, 0, "end"), f_ms.insert(0, str(m)),
-                               refresh_preview()), width_px=94, height_px=32).pack(side="left", padx=(0, 6))
-    tk.Label(d, text="Roblox runs at about 60 frames per second, so anything faster than "
+
+    tint = mix(CARD, AMBER, 0.1)
+    hint_box, hint = tint_box(speed, tint, outline=mix(CARD, AMBER, 0.22), radius=16, padx=13,
+                              pady=9)
+    hint_box.pack(fill="x", pady=(12, 0))
+    tk.Label(hint, text="⚠", bg=tint, fg=AMBER, font=("Segoe UI Symbol", 9)).pack(
+        side="left", anchor="n", padx=(0, 7))
+    tk.Label(hint, text="Roblox runs at about 60 frames per second, so anything faster than "
              "about 16 ms mostly merges into one click and looks more like a bot.",
-             bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
-             wraplength=int(400 * sk)).pack(anchor="w", pady=(10, 0))
+             bg=tint, fg=TEXT_2, font=("Segoe UI", 8), justify="left",
+             wraplength=int(330 * sk)).pack(side="left")
+
+    # only over Roblox
     only_roblox = {"v": settings.get("clicker_only_roblox", True)}
-    only_row = tk.Frame(d, bg=BG)
-    only_row.pack(fill="x", pady=(12, 0))
-    toggle_switch(only_row, only_roblox["v"], lambda v: only_roblox.update(v=v)).pack(side="right")
-    tk.Label(only_row, text="Only click over Roblox games", bg=BG, fg=TEXT,
+    box2, only = panel(d, 420, padx=18, pady=12, radius=26)
+    box2.pack(fill="x", pady=(10, 0))
+    only_row = tk.Frame(only, bg=CARD)
+    only_row.pack(fill="x")
+    toggle_switch(only_row, only_roblox["v"], lambda v: only_roblox.update(v=v)).pack(
+        side="right", padx=(12, 0))
+    labels = tk.Frame(only_row, bg=CARD)
+    labels.pack(side="left", fill="x", expand=True)
+    tk.Label(labels, text="Only click over Roblox games", bg=CARD, fg=TEXT,
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    tk.Label(only_row, text="Turn off to click anywhere your mouse is, like a normal auto clicker.",
-             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
-    tk.Label(d, text="F6 starts and stops it, also inside the game." if not
-             clicker.get("no_hotkey") else "F6 is used by another program: use the Start button.",
-             bg=BG, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(10, 0))
+    tk.Label(labels, text="Turn off to click anywhere your mouse is,\nlike a normal auto clicker.",
+             bg=CARD, fg=MUTED, font=("Segoe UI", 9), justify="left").pack(anchor="w")
+
+    # hotkey
+    key_row = tk.Frame(d, bg=BG)
+    key_row.pack(fill="x", pady=(14, 0))
+    kw, kh = int(32 * sk), int(22 * sk)
+    key = tk.Canvas(key_row, width=kw, height=kh, bg=BG, highlightthickness=0)
+    rounded_rect(key, 1, 1, kw - 1, kh - 1, int(6 * sk), fill=CARD, outline=BORDER_HOVER)
+    key.create_text(kw // 2, kh // 2, text="F6", fill=TEXT, font=("Segoe UI", 8, "bold"))
+    key.pack(side="left")
+    tk.Label(key_row, text=(" starts and stops it, also inside the game." if not
+                            clicker.get("no_hotkey") else
+                            " is used by another program: use the Start button."),
+             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(6, 0))
     err = tk.Label(d, text="", bg=BG, fg=RED, font=("Segoe UI", 9))
     err.pack(anchor="w", pady=(6, 0))
 
@@ -4792,8 +5359,9 @@ def clicker_settings():
 
     button_row = tk.Frame(d, bg=BG)
     button_row.pack(fill="x", pady=(10, 0))
-    button(button_row, "Save", ACCENT, save, width_px=100, height_px=38).pack(side="right")
-    button(button_row, "Cancel", BORDER, d.destroy, width_px=90, height_px=38).pack(side="right", padx=8)
+    button(button_row, "Save", ACCENT, save, width_px=100, height_px=38, round_=19).pack(side="right")
+    button(button_row, "Cancel", BORDER, d.destroy, width_px=90, height_px=38, round_=19).pack(
+        side="right", padx=8)
     d.bind("<Escape>", lambda e: d.destroy())
     d.bind("<Return>", save)
     d.update_idletasks()
@@ -5041,8 +5609,22 @@ def open_settings():
     scroll_canvas = tk.Canvas(top, bg=BG, highlightthickness=0)
     scroll_canvas.pack(side="left", fill="both", expand=True)
     o = tk.Frame(scroll_canvas, bg=BG)
-    scroll_canvas.create_window(0, 0, window=o, anchor="nw")
+    content_id = scroll_canvas.create_window(0, 0, window=o, anchor="nw")
+
+    def fit_content(e):
+        """The content follows the window width (centred, never wider than 560)."""
+        w = min(e.width, int(560 * sk))
+        scroll_canvas.itemconfigure(content_id, width=w)
+        scroll_canvas.coords(content_id, (e.width - w) // 2, 0)
+
+    scroll_canvas.bind("<Configure>", fit_content)
     top.bind("<MouseWheel>", lambda e: scroll_canvas.yview_scroll(-e.delta // 120, "units"))
+
+    def wrap_to(label, frame):
+        """Text that wraps to the width it really has, however wide the window is."""
+        label.configure(wraplength=int(90 * sk))
+        frame.bind("<Configure>", lambda e: label.configure(wraplength=max(int(90 * sk), e.width)),
+                   add="+")
     head = tk.Frame(o, bg=BG)
     head.pack(fill="x", pady=(0, 8))
     hs = int(44 * sk)
@@ -5091,8 +5673,10 @@ def open_settings():
         tk.Label(texts, text=title_text, bg=CARD, fg=TEXT,
                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
         if description:
-            tk.Label(texts, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9),
-                     justify="left", wraplength=int(wrap * sk)).pack(anchor="w")
+            label = tk.Label(texts, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9),
+                             justify="left", anchor="w")
+            label.pack(anchor="w", fill="x")
+            wrap_to(label, texts)
         return row_frame, texts
 
     def row(box, title_text, description, value_int, on_change, glyph="•", colour=None):
@@ -5105,8 +5689,10 @@ def open_settings():
         texts.pack(side="left", fill="x", expand=True)
         tk.Label(texts, text=title_text, bg=CARD, fg=TEXT,
                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        tk.Label(texts, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9),
-                 justify="left", wraplength=int(240 * sk)).pack(anchor="w")
+        label = tk.Label(texts, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9),
+                         justify="left", anchor="w")
+        label.pack(anchor="w", fill="x")
+        wrap_to(label, texts)
 
     def setter(key_name):
         def f(v):
@@ -5265,7 +5851,7 @@ def open_settings():
     # never taller than the app window (the rest scrolls)
     max_value = min(root.winfo_screenheight() - int(140 * sk),
                     root.winfo_height() - int(40 * sk)) - bottom_row.winfo_reqheight() - int(100 * sk)
-    scroll_canvas.configure(width=o.winfo_reqwidth(), height=min(o.winfo_reqheight(), max_value),
+    scroll_canvas.configure(height=min(o.winfo_reqheight(), max_value),
                          scrollregion=(0, 0, o.winfo_reqwidth(), o.winfo_reqheight()))
     o.bind("<Configure>", lambda e: scroll_canvas.configure(
         scrollregion=(0, 0, e.width, e.height)))
@@ -5374,8 +5960,11 @@ if not take_lock():
 ACCOUNTS.mkdir(parents=True, exist_ok=True)
 
 sk = root.winfo_fpixels("1i") / 96
-root.geometry(f"{int(490 * sk)}x{int(700 * sk)}")
-root.minsize(int(440 * sk), int(480 * sk))
+# a fixed size that cannot be changed (never taller than the screen; the list scrolls)
+_win_w = int(490 * sk)
+_win_h = max(int(480 * sk), min(int(800 * sk), root.winfo_screenheight() - int(110 * sk)))
+root.geometry(f"{_win_w}x{_win_h}")
+root.resizable(False, False)
 
 # the Minimal theme has a dark grey gradient, too dark for the logo: use its accent there
 LOGO_A, LOGO_B = ((GRAD_A, GRAD_B) if max(int(GRAD_A[i:i + 2], 16) for i in (1, 3, 5)) > 90
@@ -5590,11 +6179,112 @@ status_line = tk.Label(root, textvariable=status, bg=BG, fg=FAINT, font=("Segoe 
 status_line.pack(side="bottom", fill="x", pady=(4, 6))
 
 
-def footer_button(glyph, txt, action):
-    """Tab-bar style button: big icon, small label."""
+def icon_picture(kind, size, back, strength=1.0):
+    """Footer icons in the logo's style: smooth edges, the logo's gradient on the front
+    shapes and a dim tile colour on the back ones. strength < 1 makes the colours softer."""
+    import struct
+    import zlib
+    u = size / 24
+
+    def rgb(colour):
+        return [int(colour[i:i + 2], 16) for i in (1, 3, 5)]
+
+    def box(x, y, x1, y1, x2, y2, radius):  # signed distance to a rounded box
+        qx = abs(x - (x1 + x2) / 2) - (x2 - x1) / 2 + radius
+        qy = abs(y - (y1 + y2) / 2) - (y2 - y1) / 2 + radius
+        return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
+
+    def stroke(x, y, points, half):  # distance to a thick line through the points
+        best = 99
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            dx, dy = bx - ax, by - ay
+            t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+            best = min(best, math.hypot(x - ax - t * dx, y - ay - t * dy))
+        return best - half
+
+    def cover(d):
+        return max(0.0, min(1.0, 0.5 - d * u))
+
+    def polygon(x, y, points):  # signed distance: negative inside
+        inside_, best = False, 99
+        for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1]):
+            if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                inside_ = not inside_
+            dx, dy = bx - ax, by - ay
+            t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+            best = min(best, math.hypot(x - ax - t * dx, y - ay - t * dy))
+        return -best if inside_ else best
+
+    def shapes(x, y):
+        """(front, back, white) coverage of this point."""
+        if kind == "arrange":
+            front = max(cover(box(x, y, 2, 2, 11, 11, 3)), cover(box(x, y, 13, 13, 22, 22, 3)))
+            back = max(cover(box(x, y, 13, 2, 22, 11, 3)), cover(box(x, y, 2, 13, 11, 22, 3)))
+            return front, back, 0
+        if kind == "minimize":
+            window = cover(box(x, y, 2, 2, 22, 16, 4))
+            bar = cover(box(x, y, 5, 19, 19, 22.5, 1.75))
+            arrow = cover(stroke(x, y, ((8, 7.5), (12, 11.5), (16, 7.5)), 1.35))
+            return bar, window, arrow * window
+        if kind == "stats":
+            back = cover(box(x, y, 1.5, 1.5, 22.5, 22.5, 6))
+            bars = max(cover(box(x, y, 5.5, 12.5, 8.5, 18.5, 1.5)),
+                       cover(box(x, y, 10.5, 9, 13.5, 18.5, 1.5)),
+                       cover(box(x, y, 15.5, 5.5, 18.5, 18.5, 1.5)))
+            return 0, back, bars
+        if kind == "clicker":  # gradient tile with a mouse pointer
+            tile_ = cover(box(x, y, 0.5, 0.5, 23.5, 23.5, 7.5))
+            arrow = ((7.5, 4.5), (7.5, 18.5), (11, 15.4), (13.6, 20.6), (16.2, 19.4),
+                     (13.7, 14.4), (18.4, 14.2))
+            return tile_, 0, cover(polygon(x, y, arrow)) * tile_
+        if kind == "settings":
+            dx, dy = x - 12, y - 12
+            r = math.hypot(dx, dy)
+            a = math.atan2(dy, dx)
+            tooth = max(0.0, min(1.0, (math.cos(8 * a) + 0.1) * 4))
+            gear = cover(r - (8.2 + 2.6 * tooth))
+            hole = cover(r - 3.6)
+            return gear * (1 - hole), 0, 0
+        return 0, 0, 0
+
+    def over(under, colour, k):
+        return [p_ + (q - p_) * k for p_, q in zip(under, colour)]
+
+    base = rgb(back)
+    first = over(base, rgb(LOGO_A), strength)
+    second = over(base, rgb(LOGO_B), strength)
+    behind = rgb(mix(back, LOGO_B, 0.3 + 0.2 * strength))
+    white = over(base, (255, 255, 255), 0.55 + 0.45 * strength)
+    pixels = bytearray()
+    for j in range(size):
+        for i in range(size):
+            x, y = (i + 0.5) / u, (j + 0.5) / u
+            front, rest, light = shapes(x, y)
+            colour = over(behind, over(first, second, (x + y) / 48), front)
+            colour = over(colour, white, light)
+            pixels += bytes(max(0, min(255, round(v))) for v in colour)
+            pixels.append(round(255 * max(front, rest, light)))
+    lines = b"".join(b"\0" + bytes(pixels[k:k + 4 * size])
+                     for k in range(0, len(pixels), 4 * size))
+
+    def chunk(name, body):
+        return (struct.pack(">I", len(body)) + name + body
+                + struct.pack(">I", zlib.crc32(name + body)))
+
+    return tk.PhotoImage(data=b"\x89PNG\r\n\x1a\n" + chunk(
+        b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(lines, 6)) + chunk(b"IEND", b""))
+
+
+def footer_button(kind, txt, action):
+    """Tab-bar style button: logo-style icon, small label."""
+    sk = root.winfo_fpixels("1i") / 96
     b = tk.Frame(footer, bg=CARD, cursor="hand2")
-    icon = tk.Label(b, text=glyph, bg=CARD, fg=TEXT_2, font=("Segoe UI Symbol", 12), cursor="hand2")
-    icon.pack(pady=(7, 0))
+    size = int(24 * sk)
+    pictures = (icon_picture(kind, size, CARD, 0.85), icon_picture(kind, size, BORDER, 1.0))
+    icon = tk.Label(b, image=pictures[0], bg=CARD, cursor="hand2")
+    icon.pictures = pictures  # keep a reference
+    icon.pack(pady=(8, 2))
     label = tk.Label(b, text=txt, bg=CARD, fg=MUTED, font=("Segoe UI", 8, "bold"), cursor="hand2")
     label.pack(pady=(0, 7))
     parts = (b, icon, label)
@@ -5602,19 +6292,29 @@ def footer_button(glyph, txt, action):
     def hover(on):
         for w in parts:
             w.configure(bg=BORDER if on else CARD)
-        icon.configure(fg=ACCENT if on else TEXT_2)
+        icon.configure(image=pictures[1 if on else 0])
+        label.configure(fg=TEXT if on else MUTED)
 
     for w in parts:
         w.bind("<Button-1>", action)
-        w.bind("<Enter>", lambda e: hover(True))
-        w.bind("<Leave>", lambda e: hover(False))
+    b.bind("<Enter>", lambda e: hover(True))
+    b.bind("<Leave>", lambda e: hover(False) if not inside(b) else None)
     return b
 
 
-arrange_btn = footer_button("▦", "Arrange", layout_menu)
-minimize_btn = footer_button("▁", "Minimize", lambda e: minimize_games())
-stats_btn = footer_button("◷", "Stats", lambda e: show_stats())
-settings_btn = footer_button("⚙", "Settings", lambda e: open_settings())
+def inside(widget):
+    w = widget.winfo_containing(*widget.winfo_pointerxy())
+    while w is not None:
+        if w is widget:
+            return True
+        w = w.master
+    return False
+
+
+arrange_btn = footer_button("arrange", "Arrange", layout_menu)
+minimize_btn = footer_button("minimize", "Minimize", lambda e: minimize_games())
+stats_btn = footer_button("stats", "Stats", lambda e: show_stats())
+settings_btn = footer_button("settings", "Settings", lambda e: open_settings())
 for _i, _b in enumerate((arrange_btn, minimize_btn, stats_btn, settings_btn)):
     footer.grid_columnconfigure(_i, weight=1, uniform="tabs")
     _b.grid(row=0, column=_i, sticky="nsew", padx=4, pady=4)

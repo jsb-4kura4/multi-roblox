@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/overview.png" alt="Multi Roblox" width="100%">
-</p>
-
 <h1 align="center">Multi Roblox</h1>
 
 <p align="center">
@@ -48,10 +44,6 @@
 - Built-in updates: an **Update** button appears when a new version is out, and you can go back to a previous version
 - *What's new* window with the full changelog
 
-<p align="center">
-  <img src="docs/themes.png" alt="Themes" width="100%">
-</p>
-
 ## Requirements
 
 - Windows 10 or 11 (64-bit)
@@ -76,10 +68,6 @@ Updating later is automatic: when a new version is released, Multi Roblox shows 
 6. Keep the Multi Roblox window open while you play.
 
 **Groups:** click **+ New group**, choose the accounts, set their order with ▲▼ and mark the main account with ☆. After **Play all** the games are arranged automatically, the main account gets the big window.
-
-<p align="center">
-  <img src="docs/layouts.png" alt="Main + others layout" width="80%">
-</p>
 
 ## FAQ
 

@@ -2,6 +2,22 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.7
+
+- New: reordering accounts carries the whole tile with a glow, and it glides into its new place
+- New: the window has a fixed size, so it can no longer be stretched or lag when resized
+- Fixed: the app lagged when the window was resized (most of all with group tiles)
+- Fixed: Settings were cut off in a narrow window and stuck to the left in a wide one
+- Fixed: an account whose name equals its Roblox username showed "Roblox account" instead of @username
+- New: Stats page with Today, 7 days and All time totals
+- New: switch between the last 7 and 30 days
+- New: one chart for all accounts, each in its own colour; point at a day to see who played and how long
+- New: accounts in Stats are sorted by play time, with their avatars
+- Look: new icons at the bottom in the style of the logo
+- Look: Add-ons tab redesigned; an add-on's settings open inside its own card
+- Look: new Auto clicker speed window; small windows have rounded corners
+- Look: new New group / Edit group page, with avatars and a Save button that stays visible
+
 ## 1.0.6
 
 - Fixed: after Kill, starting the same account again could crash Roblox right away
