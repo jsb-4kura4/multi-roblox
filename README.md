@@ -21,7 +21,7 @@
 - Several Roblox clients at once (multi-instance)
 - Every account has its own saved login, you only log in once
 - Real Roblox avatars and usernames on the account cards
-- Live status for every account: *Ready*, *Launching*, *In game*
+- Live status for every account: *Ready*, *In launcher*, *Launching*, *In game*
 - Drag accounts to change their order
 
 **Playing**
@@ -29,7 +29,8 @@
 - Favourite games: save them with ★ and pick them from a list
 - Groups: launch several accounts one after another with **Play all**
 - Choose the launch order of a group and mark a **main** account
-- **Kill** closes all games of a group with one click
+- **Kill** closes the game of one account or a whole group with one click
+- Loading screen that stays until your accounts are really in game
 - Game windows show the account name (`Roblox - YourAccount`)
 
 **Windows and performance**
@@ -37,14 +38,14 @@
 - Lower the priority of games so your PC stays responsive
 - Optional memory release every 5 minutes
 - Minimise all games at once
-- Game and RAM counter in the header
+- The header shows who is playing and how much memory the games use
 
 **Extras**
 - Play time statistics (today, last 7 days, all time)
-- Optional auto clicker (off by default)
+- Add-ons tab with an optional auto clicker (off by default)
 - 5 colour themes: Aurora, Neon, Ocean, Sunset, Minimal
 - Start with Windows
-- Built-in updates: an **Update** button appears when a new version is out
+- Built-in updates: an **Update** button appears when a new version is out, and you can go back to a previous version
 - *What's new* window with the full changelog
 
 <p align="center">

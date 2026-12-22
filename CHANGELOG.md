@@ -2,6 +2,22 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.6
+
+- Fixed: after Kill, starting the same account again could crash Roblox right away
+- Fixed: a game picked on the Roblox website could close right away while other accounts were playing
+- Fixed: a game that Roblox reopened by itself (e.g. Reconnect) showed its account as Ready
+- Fixed: Roblox's tray helper was counted as a running game
+- New: tabs for Accounts, Groups and Add-ons (the auto clicker is the first add-on)
+- New: groups are tiles with the game's picture and the avatars of their accounts
+- New: loading screen for accounts and groups that stays until you are really in game
+- New: "In launcher" shows that an account is open and waits for you to pick a game
+- New: everything opens inside the app: Settings, What's new, Stats, questions and messages
+- New: update card with a progress bar
+- Look: new header with a logo and the avatars of the accounts that are playing
+- Look: redesigned account tiles and an animated start screen
+- Look: smooth animations for tabs, buttons, switches and pages
+
 ## 1.0.5
 
 - Kill button on every account that is in game

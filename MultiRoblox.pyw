@@ -19,7 +19,6 @@ import time
 import tkinter as tk
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import messagebox
 
 # Colour themes (Settings -> Appearance). The chosen one is applied at start-up.
 THEMES = {
@@ -60,11 +59,24 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.6": ["Fixed: after Kill, starting the same account again could crash Roblox right away",
+              "Fixed: a game picked on the Roblox website could close right away while other accounts were playing",
+              "Fixed: a game that Roblox reopened by itself (e.g. Reconnect) showed its account as Ready",
+              "Fixed: Roblox's tray helper was counted as a running game",
+              "New: tabs for Accounts, Groups and Add-ons (the auto clicker is the first add-on)",
+              "New: groups are tiles with the game's picture and the avatars of their accounts",
+              "New: loading screen for accounts and groups that stays until you are really in game",
+              "New: \"In launcher\" shows that an account is open and waits for you to pick a game",
+              "New: everything opens inside the app: Settings, What's new, Stats, questions and messages",
+              "New: update card with a progress bar",
+              "Look: new header with a logo and the avatars of the accounts that are playing",
+              "Look: redesigned account tiles and an animated start screen",
+              "Look: smooth animations for tabs, buttons, switches and pages"],
     "1.0.5": ["Kill button on every account that is in game",
               "Go back to a previous version in Settings, just in case",
               "Accounts are now tiles, two per row: drag a whole tile to change the order",
@@ -175,6 +187,7 @@ def migrate_settings(data):
 DATA_DIR = migrate_old_data() if not (len(sys.argv) == 4 and sys.argv[1] == "--account") \
     else APP_DIR / "data"
 ACCOUNTS = DATA_DIR / "accounts"
+SHARE_LINKS = DATA_DIR / "share_links.json"  # share link code -> place id
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULTS = {"name": "", "welcome": True, "close_account_window": True,
             "low_priority": False, "free_ram": False,
@@ -184,7 +197,8 @@ DEFAULTS = {"name": "", "welcome": True, "close_account_window": True,
             "clicker_enabled": False, "clicker_ms": 100,
             "clicker_only_roblox": True, "on_close": "ask",
             "order": [], "theme": "aurora",
-            "window_names": True, "favourites": [], "skip_version": ""}
+            "window_names": True, "favourites": [], "skip_version": "",
+            "last_games": {}, "tab": "accounts"}
 
 
 def load_settings():
@@ -207,13 +221,44 @@ settings = load_settings()
 globals().update(THEMES.get(settings.get("theme"), THEMES["aurora"]))
 
 
+def deep_link_join(url):
+    """roblox://experiences/start?placeId=... -> JS that joins with THIS window's account."""
+    from urllib.parse import urlparse, parse_qs
+    query = {k.lower(): v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    place = query.get("placeid", "")
+    if not place.isdigit():  # older form: roblox://placeId=123
+        found = re.search(r"placeid=(\d+)", url, re.I)
+        place = found.group(1) if found else ""
+    if not place.isdigit():
+        return None
+    link_code = query.get("linkcode", "")
+    instance = query.get("gameinstanceid", "")
+    if link_code and re.fullmatch(r"[0-9]+", link_code):
+        call = f"Roblox.GameLauncher.joinPrivateGame({place}, null, '{link_code}')"
+    elif instance and re.fullmatch(r"[0-9a-fA-F-]{8,64}", instance):
+        call = f"Roblox.GameLauncher.joinGameInstance({place}, '{instance}')"
+    else:
+        call = f"Roblox.GameLauncher.joinMultiplayerGame({place})"
+    return ("(function(){var t=0,i=setInterval(function(){if(window.Roblox&&Roblox.GameLauncher)"
+            "{clearInterval(i);" + call + ";}else if(++t>20){clearInterval(i);}},300);})();")
+
+
 def start_game(root, event_args, name=None):
     """Starts the game, then closes the web window to free RAM."""
     url = str(event_args.Uri)
     origin = str(event_args.InitiatingOrigin)
-    if not url.startswith("roblox-player:") or not (
-            origin.rstrip("/") == "https://www.roblox.com"):
+    if origin.rstrip("/") != "https://www.roblox.com":
         return  # anything else keeps the normal confirmation prompt
+    if url.lower().startswith("roblox:"):
+        # newer website links carry no login of their own: a running Roblox (another
+        # account) would take them and the game never opens. Join with this account instead.
+        script = deep_link_join(url)
+        if script:
+            event_args.Cancel = True
+            threading.Thread(target=lambda: root.evaluate_js(script), daemon=True).start()
+        return
+    if not url.startswith("roblox-player:"):
+        return
     try:
         os.startfile(url)
     except OSError:
@@ -286,6 +331,26 @@ def account_window(name, url):
         """)
 
     web_window.events.loaded += fetch_profile
+    share = re.search(r"roblox\.com/share(?:-links)?\?.*?\bcode=([A-Za-z0-9]{6,64})", url)
+    if share:
+        def remember_place():
+            # a share link opens the game's page: remember its place id for the game icon
+            try:
+                found = re.search(r"roblox\.com/games/([0-9]{3,})", web_window.get_current_url() or "")
+                if not found:
+                    return
+                known = {}
+                try:
+                    known = json.loads(SHARE_LINKS.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                if known.get(share.group(1)) != found.group(1):
+                    known[share.group(1)] = found.group(1)
+                    SHARE_LINKS.write_text(json.dumps(known), encoding="utf-8")
+            except Exception:
+                pass
+
+        web_window.events.loaded += remember_place
     game = re.fullmatch(r"https://www\.roblox\.com/games/([0-9]+)", url)
     if game:
         joined = []
@@ -317,14 +382,14 @@ def check_library():
     """Installs pywebview on first run, if the user agrees."""
     if importlib.util.find_spec("webview"):
         return True
-    if not messagebox.askyesno("Multi Roblox", "The pywebview library is required "
-                               "(downloaded from PyPI). Install it now?"):
+    if not startup_box("One more thing to install", "Multi Roblox needs the pywebview library "
+                       "(downloaded from PyPI) to open Roblox.", "Install", "Not now"):
         return False
     result = subprocess.run([sys.executable, "-m", "pip", "install", "pywebview==6.2.1"],
                            capture_output=True, text=True, errors="ignore",
                            creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
-        messagebox.showerror("Multi Roblox", "Installation failed:\n" + result.stderr[-800:])
+        startup_box("Installation failed", result.stderr[-800:])
         return False
     importlib.invalidate_caches()
     return True
@@ -370,14 +435,25 @@ class Finished:
         return 1
 
 
+def browsing(url):
+    """True for pages where you pick a game yourself (home, login), not a game to join."""
+    return url.rstrip("/").lower() in ("https://www.roblox.com/home",
+                                       "https://www.roblox.com") or "/login" in url
+
+
 def open_account(name, url, quiet=False):
     old = processes.get(name)
     if old and old.poll() is None:
         if not quiet:
-            messagebox.showinfo("Multi Roblox", f"The window for {name} is already open.")
+            notice(f"{name} is already open", "Its Roblox window is somewhere on your screen or taskbar.")
         return False
     processes[name] = Starting()
-    if name not in in_game.values() and "/login" not in url:
+    if url.rstrip("/") not in ("https://www.roblox.com/home", "https://www.roblox.com/login"):
+        last = settings.setdefault("last_games", {})
+        if last.get(name) != url:
+            last[name] = url
+            save_settings(settings)
+    if name not in in_game.values() and not browsing(url):
         pending[name] = time.time()
     fast_monitor.set()
 
@@ -393,7 +469,9 @@ def open_account(name, url, quiet=False):
             processes[name] = Finished()
 
     threading.Thread(target=launch, daemon=True).start()
-    if not quiet:
+    if not quiet and browsing(url):
+        status.set(f"{name}: pick a game on the Roblox website.")
+    elif not quiet:
         status.set(f"Opening the window for {name}...")
         start_overlay(name)
     return True
@@ -574,51 +652,682 @@ def card(parent, height_px=68, position="only"):
     return c, inner, hook_hover
 
 
-def start_overlay(name="", seconds_total=7, title_text=None, subtitle_text=None):
-    """Full-window loading overlay with a ring of fading dots."""
+_fades = {}
+
+
+def fade_colour(c, item, target, option="fill", ms=140):
+    """Smoothly changes the colour of a canvas item (hover effects)."""
+    key = (str(c), item, option)
+    old = _fades.pop(key, None)
+    if old:
+        try:
+            c.after_cancel(old[0])
+        except Exception:
+            pass
+    try:
+        start = c.itemcget(item, option) or target
+    except tk.TclError:
+        return
+    if not start.startswith("#") or len(start) != 7:
+        try:
+            c.itemconfigure(item, **{option: target})
+        except tk.TclError:
+            pass
+        return
+    steps = max(1, ms // 16)
+
+    def step(i=1):
+        try:
+            c.itemconfigure(item, **{option: mix(start, target, i / steps)})
+        except tk.TclError:
+            _fades.pop(key, None)
+            return
+        if i < steps:
+            _fades[key] = (c.after(16, step, i + 1),)
+        else:
+            _fades.pop(key, None)
+
+    step()
+
+
+def fade_in(window, ms=160):
+    """Window appears smoothly instead of popping up."""
+    try:
+        window.attributes("-alpha", 0.0)
+    except tk.TclError:
+        return
+    steps = max(1, ms // 16)
+
+    def step(i=1):
+        try:
+            window.attributes("-alpha", min(1.0, (i / steps) ** 0.7))
+        except tk.TclError:
+            return
+        if i < steps:
+            window.after(16, step, i + 1)
+
+    window.after(10, step)
+
+
+FULL_PAGES = ("Settings", "What's new", "Play time", "Stats", "Edit group", "New group",
+              "Previous version")
+open_pages = []  # pages shown inside the main window, newest last
+page_veil = [None]
+
+
+veil_state = {"actions": [], "phase": None, "run": 0}
+
+
+def veil_transition(action, fade_in_ms=110, fade_out_ms=170):
+    """Cross-fade the whole window: a borderless window in the background colour fades in,
+    action() changes what is shown under it, then it fades out (drawn by the graphics card,
+    so it is smooth and nothing tears). Several changes at once share one fade."""
+    v = veil_state
+
+    def run_actions():
+        while v["actions"]:
+            v["actions"].pop(0)()
+
+    v["actions"].append(action)
+    if v["phase"] == "in":
+        return  # runs as soon as the window is covered
+    if v["phase"] == "covered":
+        run_actions()
+        return
+    veil = page_veil[0]
+    try:
+        if veil is None or not veil.winfo_exists():
+            veil = tk.Toplevel(root, bg=BG)
+            veil.withdraw()
+            veil.overrideredirect(True)
+            veil.attributes("-alpha", 0.0)
+            page_veil[0] = veil
+        root.update_idletasks()
+        dark = float(veil.attributes("-alpha")) if v["phase"] == "out" else 0.0
+        veil.geometry(f"{root.winfo_width()}x{root.winfo_height()}"
+                      f"+{root.winfo_rootx()}+{root.winfo_rooty()}")
+        veil.deiconify()
+        veil.lift(root)
+    except (tk.TclError, ValueError):
+        v["phase"] = None
+        run_actions()
+        return
+    v["run"] += 1
+    mine = v["run"]
+    v["phase"] = "in"
+
+    def fade_out():
+        if v["run"] != mine:
+            return
+        v["phase"] = "out"
+
+        def step(k):
+            if v["run"] == mine:
+                veil.attributes("-alpha", 1 - k)
+
+        def done():
+            if v["run"] != mine:
+                return
+            v["phase"] = None
+            try:
+                veil.attributes("-alpha", 0.0)
+                veil.withdraw()
+            except tk.TclError:
+                pass
+
+        animate(fade_out_ms, step, done)
+
+    def swap():
+        v["phase"] = "covered"
+        try:
+            run_actions()
+            root.update_idletasks()
+        finally:
+            # the new page gets a few frames to lay itself out while it is still covered
+            root.after(70, fade_out)
+
+    animate(fade_in_ms, lambda k: veil.attributes("-alpha", dark + (1 - dark) * k), swap)
+
+
+class Window(tk.Frame):
+    """A page inside the main window (used where a separate window was used before).
+    Big ones (Settings, What's new, ...) fill the window under a "← Back" bar; small ones
+    (confirmations, Add account, ...) show as a card in the middle. It understands the
+    few window commands the rest of the program uses (title, geometry, protocol, ...)."""
+
+    def __init__(self, master=None, bg=None, padx=0, pady=0, **kwargs):
+        self.backdrop = tk.Frame(root, bg=BG)
+        super().__init__(root, bg=bg or BG, padx=padx, pady=pady, **kwargs)
+        self.kind = "card"
+        self.keys = {}
+        self.on_close = None
+        self.title_text = ""
+        self.shown = False
+        open_pages.append(self)
+        self.after_idle(self._show)
+
+    # --- window-like commands -------------------------------------------------------
+    def title(self, text=None):
+        if text is None:
+            return self.title_text
+        self.title_text = text
+        self.kind = "full" if text in FULL_PAGES else "card"
+
+    def geometry(self, *args):
+        return ""
+
+    def resizable(self, *args):
+        pass
+
+    def transient(self, *args):
+        pass
+
+    def grab_set(self):
+        pass
+
+    def attributes(self, *args):
+        return 1.0
+
+    def protocol(self, name, func=None):
+        if name == "WM_DELETE_WINDOW":
+            self.on_close = func
+
+    def focus_force(self):
+        self.focus_set()
+
+    def bind(self, sequence=None, func=None, add=None):
+        if sequence in ("<Escape>", "<Return>", "<KP_Enter>", "<MouseWheel>") and func:
+            self.keys[sequence] = func
+            return None
+        return super().bind(sequence, func, add)
+
+    def lift(self, *args):
+        if self.backdrop.winfo_exists():
+            self.backdrop.lift()
+        super().lift()
+
+    def close(self):
+        if self.on_close:
+            self.on_close()
+        else:
+            self.destroy()
+
+    def destroy(self):
+        if self in open_pages:
+            open_pages.remove(self)
+        if self.shown:
+            def gone():
+                try:
+                    self.backdrop.destroy()
+                except tk.TclError:
+                    pass
+                tk.Frame.destroy(self)
+            self.shown = False
+            veil_transition(gone, 80, 150)
+        else:
+            try:
+                self.backdrop.destroy()
+            except tk.TclError:
+                pass
+            tk.Frame.destroy(self)
+
+    # --- showing -------------------------------------------------------------------
+    def _show(self):
+        if not self.winfo_exists() or self.shown:
+            return
+        self.shown = True
+        sk = root.winfo_fpixels("1i") / 96
+
+        def place():
+            if not self.winfo_exists():
+                return
+            if self.kind == "full":
+                self.backdrop.configure(bg=BG)
+                bar = tk.Frame(self.backdrop, bg=BG, height=int(46 * sk))
+                bar.pack(fill="x")
+                bar.pack_propagate(False)
+                back = tk.Label(bar, text="←  Back", bg=BG, fg=ACCENT, cursor="hand2",
+                                font=("Segoe UI", 10, "bold"))
+                back.pack(side="left", padx=int(18 * sk))
+                back.bind("<Button-1>", lambda e: self.close())
+                back.bind("<Enter>", lambda e: back.configure(fg=lighten(ACCENT, 40)))
+                back.bind("<Leave>", lambda e: back.configure(fg=ACCENT))
+                tk.Label(bar, text=self.title_text, bg=BG, fg=MUTED,
+                         font=("Segoe UI", 9, "bold")).place(relx=0.5, rely=0.5,
+                                                             anchor="center")
+                tk.Frame(self.backdrop, bg=BORDER, height=1).pack(fill="x")
+                self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+                self.place(in_=self.backdrop, x=0, y=int(47 * sk), relwidth=1,
+                           relheight=1, height=-int(47 * sk))
+            else:  # a card in the middle of a darker background
+                self.backdrop.configure(bg=mix(BG, "#000000", 0.35))
+                self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+                self.configure(highlightthickness=1, highlightbackground=BORDER,
+                               highlightcolor=BORDER)
+                self.place(in_=self.backdrop, relx=0.5, rely=0.45, anchor="center")
+                self.backdrop.bind("<Button-1>", lambda e: None)
+            self.backdrop.lift()
+            tk.Frame.lift(self)
+
+        veil_transition(place)
+
+
+def page_key(event, sequence):
+    """Escape / Enter go to the newest page."""
+    if sequence == "<Return>" and isinstance(event.widget, (tk.Entry, tk.Text)):
+        try:
+            if event.widget.bind("<Return>"):
+                return None  # this field handles Enter itself
+        except tk.TclError:
+            pass
+    for page in reversed(open_pages):
+        if page.winfo_exists():
+            handler = page.keys.get(sequence)
+            if handler:
+                handler(event)
+            elif sequence == "<Escape>":
+                page.close()
+            return "break"
+    return None
+
+
+ring_pulse = {}  # account -> base colour of its avatar ring (In game / Launching)
+
+
+def pulse_loop():
+    """Gentle breathing of the avatar rings of accounts that are playing or launching."""
+    t = time.time()
+    for name, colour in list(ring_pulse.items()):
+        entry = states.get(name)
+        if not entry:
+            continue
+        avatar, ring_id = entry[0], entry[1]
+        speed = 4.2 if colour == ACCENT else 2.2  # launching breathes faster
+        k = 0.5 + 0.5 * math.sin(t * speed)
+        try:
+            avatar.itemconfigure(ring_id, outline=mix(mix(CARD, colour, 0.35), colour, k))
+        except tk.TclError:
+            pass
+    root.after(50, pulse_loop)
+
+
+def account_launch_state(name):
+    """'game', 'launching' or 'waiting' for the loading screen."""
+    if name in in_game.values():
+        return "game"
+    process = processes.get(name)
+    if name in pending or (process and process.poll() is None):
+        return "launching"
+    return "waiting"
+
+
+def small_avatar(name, size):
+    """Round avatar picture of an account, shrunk to fit size (or None)."""
+    if (ACCOUNTS / name / "avatar.png").exists():
+        return cached_picture(ACCOUNTS / name / "avatar.png", size)
+    return None
+
+
+def launch_screen(accounts, title, group=False, game=""):
+    """Loading screen that stays until the accounts are really in game."""
     global overlay
     if overlay:
         overlay.destroy()
-    overlay = tk.Frame(root, bg=BG)
-    overlay.place(x=0, y=0, relwidth=1, relheight=1)
-    middle = tk.Frame(overlay, bg=BG)
-    middle.place(relx=0.5, rely=0.45, anchor="center")
     sk = root.winfo_fpixels("1i") / 96
-    size = int(90 * sk)
-    ring = tk.Canvas(middle, width=size, height=size, bg=BG, highlightthickness=0)
-    ring.pack()
-    tk.Label(middle, text=title_text or "Launching" + (f"  \u2022  {name}" if name else ""),
-             bg=BG, fg=TEXT, font=("Segoe UI", 16 if title_text else 14, "bold")).pack(pady=(14, 2))
-    tk.Label(middle, text=subtitle_text or "This takes a few seconds...", bg=BG, fg=MUTED,
-             font=("Segoe UI", 10)).pack()
-    done = time.time() + seconds_total
-    mine = overlay
-    if title_text:  # welcome screen: click to skip
-        mine.bind("<Button-1>", lambda e: setattr(mine, "skip", True))
-    points = 10
+    w, h = max(root.winfo_width(), 300), max(root.winfo_height(), 300)
+    c = tk.Canvas(root, bg=BG, highlightthickness=0)
+    c.place(x=0, y=0, relwidth=1, relheight=1)
+    overlay = mine = c
+    single = accounts[0] if not group else None
+    tone = AVATAR_COLOURS[sum(map(ord, single)) % len(AVATAR_COLOURS)] if single else ACCENT
+    cx, cy = w / 2, h * (0.38 if group else 0.42)
+    for i in range(30, 0, -1):
+        t = i / 30
+        rx, ry = w * 0.75 * t, h * 0.42 * t
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry, outline="",
+                      fill=mix(BG, mix(tone, GRAD_B, t), 0.2 * (1 - t) ** 1.5))
+    d = int(92 * sk)
+    ring_r = d * 0.78
+    c.create_oval(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r,
+                  outline=mix(BG, BORDER, 0.7), width=max(2, int(2 * sk)))
+    arc_a = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=90,
+                         extent=70, style="arc", outline=tone, width=max(3, int(3 * sk)))
+    arc_b = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=270,
+                         extent=40, style="arc", outline=GRAD_B, width=max(3, int(3 * sk)))
+    image = small_avatar(single, d) if single else None
+    images = [image]
+    r = d / 2
+    icon = {"path": None, "shown": False}
+    if group:
+        core = rounded_rect(c, cx - r * 0.8, cy - r * 0.8, cx + r * 0.8, cy + r * 0.8, r * 0.36,
+                            fill=ACCENT, outline="", tags="group_tile")
+        c.create_text(cx, cy, text="◈", fill="white", font=("Segoe UI Symbol", 24, "bold"),
+                      tags="group_tile")
+        if game:  # the game's own icon replaces the tile when it is available
+            threading.Thread(target=lambda: icon.update(path=game_icon(game)),
+                             daemon=True).start()
+    else:
+        core = c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="",
+                             fill=mix(CARD, tone, 0.35) if image else tone)
+        if image:
+            c.create_image(cx, cy, image=image)
+        else:
+            c.create_text(cx, cy, text=single[:1].upper(), fill="white",
+                          font=("Segoe UI", 26, "bold"))
+    core_fill = c.itemcget(core, "fill")
+    title_id = c.create_text(cx, cy + ring_r + int(38 * sk), text=title, fill=TEXT,
+                             font=("Segoe UI", 16, "bold"))
+    sub = c.create_text(cx, cy + ring_r + int(66 * sk), text="Opening Roblox...", fill=MUTED,
+                        font=("Segoe UI", 10))
+    # group: a row of the accounts with their own state rings
+    chips = {}
+    if group:
+        sd = int(36 * sk)
+        gap = int(14 * sk)
+        shown = accounts[:7]
+        total_w = len(shown) * sd + (len(shown) - 1) * gap
+        y = cy + ring_r + int(108 * sk)
+        for i, name in enumerate(shown):
+            x = cx - total_w / 2 + i * (sd + gap) + sd / 2
+            colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
+            ring = c.create_oval(x - sd / 2 - 3, y - sd / 2 - 3, x + sd / 2 + 3, y + sd / 2 + 3,
+                                 outline=BORDER, width=max(2, int(2 * sk)))
+            pic = small_avatar(name, sd)
+            images.append(pic)
+            c.create_oval(x - sd / 2, y - sd / 2, x + sd / 2, y + sd / 2, outline="",
+                          fill=mix(CARD, colour, 0.35) if pic else colour)
+            if pic:
+                c.create_image(x, y, image=pic)
+            else:
+                c.create_text(x, y, text=name[:1].upper(), fill="white",
+                              font=("Segoe UI", 11, "bold"))
+            c.create_text(x, y + sd / 2 + int(12 * sk), text=name[:9], fill=FAINT,
+                          font=("Segoe UI", 8))
+            chips[name] = ring
+    c.images = images
+    bar_w, bar_y = min(int(220 * sk), w * 0.6), h - int(70 * sk)
+    bar_track = c.create_line(cx - bar_w / 2, bar_y, cx + bar_w / 2, bar_y,
+                              fill=mix(BG, BORDER, 0.8), width=max(3, int(4 * sk)),
+                              capstyle="round")
+    bar = c.create_line(cx - bar_w / 2, bar_y, cx - bar_w / 2 + 1, bar_y, fill=tone,
+                        width=max(3, int(4 * sk)), capstyle="round")
+    if group:  # the group can still be stopped while it launches
+        group_name = title.replace("Launching ", "", 1)
+        bw, bh = int(96 * sk), int(32 * sk)
+        stop_bg = rounded_rect(c, cx - bw / 2, h - int(46 * sk) - bh / 2, cx + bw / 2,
+                               h - int(46 * sk) + bh / 2, int(10 * sk), fill=BORDER, outline="",
+                               tags="stop")
+        c.create_text(cx, h - int(46 * sk), text="■  Stop", fill=TEXT_2,
+                      font=("Segoe UI", 9, "bold"), tags="stop")
 
-    def step(i=0):
-        if mine is not overlay:
+        def stop(_e=None):
+            mine.stopped = True
+            if sequence.get("group") == group_name:
+                play_group(group_name)  # stops the launch sequence
+
+        c.tag_bind("stop", "<Enter>", lambda e: (c.configure(cursor="hand2"),
+                                                 fade_colour(c, stop_bg, RED)))
+        c.tag_bind("stop", "<Leave>", lambda e: (c.configure(cursor=""),
+                                                 fade_colour(c, stop_bg, BORDER)))
+        c.tag_bind("stop", "<Button-1>", stop)
+        bar_y = h - int(84 * sk)
+        c.coords(bar_track, cx - bar_w / 2, bar_y, cx + bar_w / 2, bar_y)
+    start = time.time()
+    began = {}  # account -> when it started launching
+    view = {"bar": 0.0, "done_at": None}
+
+    def frame():
+        if mine is not overlay or not mine.winfo_exists():
             return
-        if time.time() > done or getattr(mine, "skip", False):
+        now = time.time()
+        states_now = {k: account_launch_state(k) for k in accounts}
+        progress = 0.0
+        for k, st in states_now.items():
+            if st == "game":
+                progress += 1
+            elif st == "launching":
+                began.setdefault(k, now)
+                progress += min(0.85, 0.12 + (now - began[k]) / 30)
+        progress /= len(accounts)
+        in_game_count = sum(st == "game" for st in states_now.values())
+        everyone = in_game_count == len(accounts)
+        busy = any(st == "launching" for st in states_now.values()) or (
+            group and sequence.get("group") == title.replace("Launching ", "", 1))
+        if everyone and view["done_at"] is None:
+            view["done_at"] = now
+        finished = view["done_at"] is not None and now - view["done_at"] > 0.8
+        gave_up = (not busy and not everyone and now - start > 6) or now - start > 150
+        stopped = getattr(mine, "stopped", False)
+        if finished or gave_up or stopped:
+            mine.destroy()
+            if stopped:
+                status.set(f"Stopped {title.replace('Launching ', '', 1)}.")
+            elif group:
+                pass  # the group's own message ("all N launched") stays
+            elif gave_up and not everyone:
+                status.set("Roblox did not start. Try Play again.")
+            else:
+                status.set("Keep this window open while you play.")
+            return
+        # visuals
+        view["bar"] += ((1.0 if everyone else progress) - view["bar"]) * 0.12
+        c.coords(bar, cx - bar_w / 2, bar_y, cx - bar_w / 2 + max(1, bar_w * view["bar"]), bar_y)
+        spin = (now - start) * (420 if everyone else 300)
+        c.itemconfigure(arc_a, start=90 - spin, extent=60 + 40 * math.sin(spin / 90),
+                        outline=GREEN if everyone else tone)
+        c.itemconfigure(arc_b, start=270 - spin * 0.8)
+        breathe = 0.5 + 0.5 * math.sin((now - start) * 4)
+        c.itemconfigure(core, fill=mix(core_fill, lighten(core_fill, 30), breathe * 0.25))
+        if group and icon["path"] and not icon["shown"]:
+            icon["shown"] = True
+            try:
+                side = int(r * 1.7)
+                pic = fit_picture(tk.PhotoImage(file=str(icon["path"])), side)
+                round_corners(pic, int(pic.width() * 0.22))
+                images.append(pic)
+                c.delete("group_tile")  # the breathing tile is gone; the icon stays still
+                c.create_image(cx, cy, image=pic)
+            except tk.TclError:
+                pass
+        if group:
+            for k, ring in chips.items():
+                st = states_now.get(k)
+                colour = GREEN if st == "game" else ACCENT if st == "launching" else BORDER
+                if st == "launching":
+                    colour = mix(mix(BG, ACCENT, 0.4), ACCENT, breathe)
+                c.itemconfigure(ring, outline=colour)
+            launching = [k for k, st in states_now.items() if st == "launching"]
+            txt = (f"All {len(accounts)} in game!" if everyone else
+                   f"{in_game_count} of {len(accounts)} in game"
+                   + (f"  ·  starting {launching[0]}" if launching else ""))
+        else:
+            st = states_now[single]
+            process = processes.get(single)
+            txt = ("In game!" if st == "game" else
+                   "Opening Roblox..." if process and process.poll() is None else
+                   "Starting the game...")
+        c.itemconfigure(sub, text=txt, fill=GREEN if everyone else MUTED)
+        if everyone:
+            c.itemconfigure(title_id, text="Have fun!" if not group else title.replace(
+                "Launching", "Playing", 1))
+        root.after(16, frame)
+
+    frame()
+
+
+def start_overlay(name="", seconds_total=7, title_text=None, subtitle_text=None):
+    """Loading screen over the window: account avatar with spinning rings and progress."""
+    global overlay
+    if name and not title_text:
+        launch_screen([name], f"Launching {name}")
+        return
+    if overlay:
+        overlay.destroy()
+    sk = root.winfo_fpixels("1i") / 96
+    w, h = max(root.winfo_width(), 300), max(root.winfo_height(), 300)
+    c = tk.Canvas(root, bg=BG, highlightthickness=0, cursor="hand2")
+    c.place(x=0, y=0, relwidth=1, relheight=1)
+    overlay = mine = c
+    closing = bool(title_text) and not name
+    tone = RED if closing else (AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
+                                if name else ACCENT)
+    cx, cy = w / 2, h * 0.42
+    for i in range(30, 0, -1):  # glow in the account's colour
+        t = i / 30
+        rx, ry = w * 0.75 * t, h * 0.42 * t
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry, outline="",
+                      fill=mix(BG, mix(tone, GRAD_B, t), 0.2 * (1 - t) ** 1.5))
+    d = int(92 * sk)
+    ring_r = d * 0.78
+    c.create_oval(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r,
+                  outline=mix(BG, BORDER, 0.7), width=max(2, int(2 * sk)))
+    arc_a = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=90,
+                         extent=70, style="arc", outline=tone, width=max(3, int(3 * sk)))
+    arc_b = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=270,
+                         extent=40, style="arc", outline=GRAD_B, width=max(3, int(3 * sk)))
+    image = small_avatar(name, d) if name else None
+    c.image = image
+    r = d / 2
+    core = c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="",
+                         fill=mix(CARD, tone, 0.35) if image else tone)
+    if image:
+        c.create_image(cx, cy, image=image)
+    else:
+        c.create_text(cx, cy, text="⏻" if closing else (name[:1].upper() or "M"), fill="white",
+                      font=("Segoe UI Symbol" if closing else "Segoe UI", 26, "bold"))
+    title = title_text or (f"Launching {name}" if name else "Launching")
+    c.create_text(cx, cy + ring_r + int(38 * sk), text=title, fill=TEXT,
+                  font=("Segoe UI", 16, "bold"))
+    steps = ([subtitle_text] if subtitle_text else
+             ["Opening Roblox...", "Signing in...", "Joining the game...", "Almost there..."])
+    sub = c.create_text(cx, cy + ring_r + int(66 * sk), text=steps[0], fill=MUTED,
+                        font=("Segoe UI", 10))
+    bar_w, bar_y = min(int(220 * sk), w * 0.6), h - int(70 * sk)
+    c.create_line(cx - bar_w / 2, bar_y, cx + bar_w / 2, bar_y, fill=mix(BG, BORDER, 0.8),
+                  width=max(3, int(4 * sk)), capstyle="round")
+    bar = c.create_line(cx - bar_w / 2, bar_y, cx - bar_w / 2 + 1, bar_y, fill=tone,
+                        width=max(3, int(4 * sk)), capstyle="round")
+    if not closing:
+        c.create_text(cx, h - int(22 * sk), fill=mix(BG, FAINT, 0.6), font=("Segoe UI", 8),
+                      text="Click to hide")
+        c.bind("<Button-1>", lambda e: setattr(mine, "skip", True))
+    start = time.time()
+
+    def frame():
+        if mine is not overlay or not mine.winfo_exists():
+            return
+        t = (time.time() - start) / seconds_total
+        if t >= 1 or getattr(mine, "skip", False):
             mine.destroy()
             status.set("Keep this window open while you play.")
             return
-        ring.delete("all")
-        c, ro = size / 2, size * 0.36
-        for n in range(points):
-            angle = 2 * math.pi * n / points - math.pi / 2
-            force_close = ((i - n) % points) / points  # 0 = head of the tail
-            brightness = 1 - force_close
-            rr = size * (0.035 + 0.05 * brightness)
-            x, y = c + ro * math.cos(angle), c + ro * math.sin(angle)
-            colour = "#" + "".join(
-                f"{int(a + (b - a) * brightness):02x}"
-                for a, b in zip((0x25, 0x2b, 0x38), (0x8a, 0x6d, 0xff)))
-            ring.create_oval(x - rr, y - rr, x + rr, y + rr, fill=colour, outline="")
-        root.after(80, step, (i + 1) % points)
+        spin = (time.time() - start) * 300
+        c.itemconfigure(arc_a, start=90 - spin, extent=60 + 40 * math.sin(spin / 90))
+        c.itemconfigure(arc_b, start=270 - spin * 0.8)
+        breathe = 0.5 + 0.5 * math.sin((time.time() - start) * 4)
+        c.itemconfigure(core, fill=mix(mix(CARD, tone, 0.35) if image else tone,
+                                       lighten(tone, 30), breathe * 0.25))
+        c.coords(bar, cx - bar_w / 2, bar_y,
+                 cx - bar_w / 2 + max(1, bar_w * (1 - (1 - min(1, t)) ** 2)), bar_y)
+        c.itemconfigure(sub, text=steps[min(len(steps) - 1, int(t * len(steps)))])
+        root.after(16, frame)
 
-    step()
+    frame()
+
+
+def welcome_screen(seconds_total=2.6):
+    """Animated start screen: glow, logo with a spinning ring, greeting and a progress bar."""
+    global overlay
+    if overlay:
+        overlay.destroy()
+    sk = root.winfo_fpixels("1i") / 96
+    root.update_idletasks()
+    w, h = root.winfo_width(), root.winfo_height()
+    if w < 50 or h < 50:  # window not shown yet: use its planned size
+        size = re.match(r"(\d+)x(\d+)", root.geometry())
+        w, h = (int(size.group(1)), int(size.group(2))) if size else (490, 700)
+        if w < 50 or h < 50:
+            w, h = int(490 * sk), int(700 * sk)
+    c = tk.Canvas(root, bg=BG, highlightthickness=0, cursor="hand2")
+    c.place(x=0, y=0, relwidth=1, relheight=1)
+    overlay = mine = c
+    cx, cy = w / 2, h * 0.42
+
+    # soft glow in the theme colours behind the logo (drawn once)
+    for i in range(30, 0, -1):
+        t = i / 30
+        rx, ry = w * 0.75 * t, h * 0.42 * t
+        glow = mix(GRAD_A, GRAD_B, t)
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry, outline="",
+                      fill=mix(BG, glow, 0.2 * (1 - t) ** 1.5))
+    tile = int(84 * sk)
+    ring_r = tile * 0.86
+    ring_bg = c.create_oval(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r,
+                            outline=mix(BG, BORDER, 0.7), width=max(2, int(2 * sk)))
+    arc_a = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=90,
+                         extent=70, style="arc", outline=GRAD_A, width=max(3, int(3 * sk)))
+    arc_b = c.create_arc(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r, start=270,
+                         extent=40, style="arc", outline=GRAD_B, width=max(3, int(3 * sk)))
+    c.logos = logo_picture(tile, BG, fades=12)  # keep the references
+    logo = c.create_image(cx, cy, image=c.logos[0])
+
+    greeting = c.create_text(cx, cy + ring_r + int(40 * sk), text=f"Welcome back, {user_name()}",
+                             fill=BG, font=("Segoe UI", 18, "bold"))
+    pc = os.environ.get("COMPUTERNAME", "this PC")
+    sub = c.create_text(cx, cy + ring_r + int(70 * sk), fill=BG, font=("Segoe UI", 10),
+                        text=f"Multi Roblox v{VERSION}  •  {pc}")
+    bar_w, bar_y = min(int(220 * sk), w * 0.6), h - int(70 * sk)
+    c.create_line(cx - bar_w / 2, bar_y, cx + bar_w / 2, bar_y, fill=mix(BG, BORDER, 0.8),
+                  width=max(3, int(4 * sk)), capstyle="round")
+    bar = c.create_line(cx - bar_w / 2, bar_y, cx - bar_w / 2 + 1, bar_y, fill=ACCENT,
+                        width=max(3, int(4 * sk)), capstyle="round")
+    step_text = c.create_text(cx, bar_y + int(20 * sk), fill=FAINT, font=("Segoe UI", 9),
+                              text="Starting...")
+    c.create_text(cx, h - int(22 * sk), fill=mix(BG, FAINT, 0.6), font=("Segoe UI", 8),
+                  text="Click to skip")
+    steps = ["Starting...", "Loading your accounts...", "Checking games...", "Ready"]
+    start = time.time()
+    c.bind("<Button-1>", lambda e: setattr(mine, "skip", True))
+
+    def ease(t):
+        return 1 - (1 - min(1.0, max(0.0, t))) ** 3
+
+    def frame():
+        if mine is not overlay or not mine.winfo_exists():
+            return
+        t = (time.time() - start) / seconds_total
+        if t >= 1 or getattr(mine, "skip", False):
+            mine.destroy()
+            status.set("Keep this window open while you play.")
+            return
+        # the logo fades in while it rises a little, the ring spins
+        k = ease(t * 3)
+        c.itemconfigure(logo, image=c.logos[min(len(c.logos) - 1, int(k * len(c.logos)))])
+        c.coords(logo, cx, cy + int(10 * sk) * (1 - k))
+        spin = (time.time() - start) * 300
+        c.itemconfigure(arc_a, start=90 - spin, extent=60 + 40 * math.sin(spin / 90))
+        c.itemconfigure(arc_b, start=270 - spin * 0.8)
+        # text fades in, one after the other
+        c.itemconfigure(greeting, fill=mix(BG, TEXT, ease(t * 2.6 - 0.35)))
+        c.itemconfigure(sub, fill=mix(BG, MUTED, ease(t * 2.6 - 0.6)))
+        c.coords(bar, cx - bar_w / 2, bar_y, cx - bar_w / 2 + max(1, bar_w * ease(t * 1.05)),
+                 bar_y)
+        c.itemconfigure(step_text, text=steps[min(len(steps) - 1, int(t * len(steps)))])
+        root.after(16, frame)
+
+    frame()
+
+
+def rounded_points(x1, y1, x2, y2, r):
+    """Corner points of a rounded rectangle (same shape as rounded_rect)."""
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    points = []
+    for cx, cy, start in ((x2 - r, y1 + r, -90), (x2 - r, y2 - r, 0),
+                          (x1 + r, y2 - r, 90), (x1 + r, y1 + r, 180)):
+        for i in range(13):
+            angle = math.radians(start + i * 7.5)
+            points += (cx + r * math.cos(angle), cy + r * math.sin(angle))
+    return points
 
 
 def button(parent, txt, colour, action, width_px=100, height_px=36, hover=None, disabled=False):
@@ -636,8 +1345,8 @@ def button(parent, txt, colour, action, width_px=100, height_px=36, hover=None, 
         return c
     bg_id = rounded_rect(c, 1, 1, w - 1, h - 1, min(h // 2, int(10 * sk)), fill=colour, outline="")
     c.create_text(w // 2, h // 2, text=txt, fill="white", font=font)
-    c.bind("<Enter>", lambda e: c.itemconfigure(bg_id, fill=hover or lighten(colour)))
-    c.bind("<Leave>", lambda e: c.itemconfigure(bg_id, fill=colour))
+    c.bind("<Enter>", lambda e: fade_colour(c, bg_id, hover or lighten(colour)))
+    c.bind("<Leave>", lambda e: fade_colour(c, bg_id, colour))
     c.bind("<Button-1>", lambda e: action())
     return c
 
@@ -655,8 +1364,8 @@ def stretch_button(old, width, txt, colour, action, force=False):
     bg_id = rounded_rect(old, 1, 1, w - 1, h - 1, min(h // 2, int(10 * sk)), fill=colour,
                          outline="")
     old.create_text(w // 2, h // 2, text=txt, fill="white", font=("Segoe UI", 10, "bold"))
-    old.bind("<Enter>", lambda e: old.itemconfigure(bg_id, fill=lighten(colour)))
-    old.bind("<Leave>", lambda e: old.itemconfigure(bg_id, fill=colour))
+    old.bind("<Enter>", lambda e: fade_colour(old, bg_id, lighten(colour)))
+    old.bind("<Leave>", lambda e: fade_colour(old, bg_id, colour))
     old.bind("<Button-1>", lambda e: action())
 
 def game_url(game):
@@ -674,31 +1383,33 @@ def game_url(game):
 def play(name):
     game = game_field.get().strip()
     if not game:
-        url = "https://www.roblox.com/home"
+        url = "https://www.roblox.com/home"  # empty field: pick the game on the website
     elif re.fullmatch(r"[0-9]+", game):
         url = f"https://www.roblox.com/games/{game}"
     elif game.startswith("https://www.roblox.com/"):
         url = game  # e.g. a private server link
     else:
-        messagebox.showwarning("Multi Roblox",
-                               "Enter a game ID or a https://www.roblox.com/ link.")
+        notice("That is not a game", "Enter a game ID or a link that starts with "
+               "https://www.roblox.com/")
         return
     open_account(name, url)
 
 
 def remove_account(name):
-    if not messagebox.askyesno("Multi Roblox", f"Remove account '{name}' and its saved login?"):
-        return
-    try:
-        shutil.rmtree(ACCOUNTS / name)
-    except OSError:
-        messagebox.showerror("Multi Roblox", "Close this account's window first.")
-    refresh()
+    def remove():
+        try:
+            shutil.rmtree(ACCOUNTS / name)
+        except OSError:
+            notice(f"{name} is still in use", "Close this account's Roblox window first.")
+        refresh()
+
+    confirm(f"Remove {name}?", "Its saved login is deleted from this PC. The Roblox account "
+            "itself is not touched.", "Remove", remove)
 
 
 def add_account():
     """Add-account dialog, then log in."""
-    dialog = tk.Toplevel(root, bg=BG, padx=24, pady=22)
+    dialog = Window(root, bg=BG, padx=24, pady=22)
     dialog.title("Add account")
     dialog.resizable(False, False)
     dialog.transient(root)
@@ -743,6 +1454,34 @@ states = {}
 pending = {}  # account -> time its game launch started
 in_game = {}      # Roblox process id -> account
 foreign = set()     # games not started from this app
+recently_lost = {}  # account -> time its game ended (Roblox may reopen it by itself)
+tracker_seen = {}   # account -> last known time its window started a game
+first_seen = {}     # process id -> when it was first seen
+game_started = {}   # process id -> when it was linked to an account
+foreign_with_window = set()  # games not from this app (with a window, unlike the tray helper)
+
+
+def game_log(text):
+    """Short diagnostic log of game tracking. Never contains tickets or cookies."""
+    try:
+        file_path = DATA_DIR / "games.log"
+        if file_path.exists() and file_path.stat().st_size > 200_000:
+            file_path.replace(DATA_DIR / "games.old.log")
+        with open(file_path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+
+
+def describe_command(command):
+    """Safe summary of a Roblox command line: flag names, tracker id and place id only."""
+    if not command:
+        return "cmd=?"
+    flags = sorted(set(re.findall(r"(?:^|\s)(--?[A-Za-z][A-Za-z-]*)", command)))
+    tracker = re.search(r"browsertrackerid[=:%3Dd]*(\d{6,})", command, re.I)
+    place = re.search(r"placeid[=:%3Dd]*(\d+)", command, re.I)
+    return (f"flags={','.join(flags)} tracker={tracker.group(1) if tracker else '-'} "
+            f"place={place.group(1) if place else '-'} len={len(command)}")
 
 
 def assign_games():
@@ -751,42 +1490,91 @@ def assign_games():
     for k in [k for k, t in pending.items() if now - t > 180]:
         del pending[k]
     pids = [p for p, _ in games["list"]]
+    for p in list(first_seen):
+        if p not in pids:
+            del first_seen[p]
     for p in list(in_game):
         if p not in pids:
-            del in_game[p]
+            account = in_game.pop(p)
+            if account not in in_game.values():
+                recently_lost[account] = now
+            started = game_started.pop(p, 0)
+            game_log(f"ended pid={p} account={account} after {int(now - started)}s")
+            if started and now - started < 20:
+                status.set(f"{account}: Roblox closed the game right after it started. "
+                           "If it keeps happening, close all Roblox games and try again.")
+    for k in [k for k, t in recently_lost.items() if now - t > 180 or k in in_game.values()]:
+        del recently_lost[k]
     foreign.intersection_update(pids)
+    foreign_with_window.intersection_update(pids)
     trackers = {}
     for f in ACCOUNTS.glob("*/tracker.txt"):
         try:
             trackers[f.read_text().strip()] = f.parent.name
+            changed = f.stat().st_mtime
         except OSError:
-            pass
+            continue
+        account = f.parent.name
+        seen = tracker_seen.setdefault(account, changed)
+        if changed > seen:  # a game was just started from this account's window
+            tracker_seen[account] = changed
+            if account not in in_game.values():
+                pending[account] = now
+                fast_monitor.set()
     for p in pids:
         command = games.get("cmd", {}).get(p, "")
         for index, account in trackers.items():
             if index and re.search(rf"(?<!\d){index}(?!\d)", command):
                 if in_game.get(p) != account:
                     in_game[p] = account
+                    game_started.setdefault(p, now)
                     foreign.discard(p)
                     pending.pop(account, None)
+                    game_log(f"matched pid={p} account={account} by tracker")
                 break
+    waiting = [p for p in pids if p not in in_game and p not in foreign]
+    try:
+        windowed = pids_with_windows(set(waiting)) if waiting else set()
+    except Exception:
+        windowed = set(waiting)
     for p in pids:
         if p in in_game or p in foreign:
             continue
+        first_seen.setdefault(p, now)
+        if p not in windowed:
+            if now - first_seen[p] < 60:
+                continue  # a starting game gets its window within seconds: decide later
+            foreign.add(p)  # still no window: Roblox's tray helper, not a game
+            game_log(f"new pid={p} no window (Roblox tray helper)")
+            continue
+        command = games.get("cmd", {}).get(p, "")
         if pending:
             account = min(pending, key=pending.get)  # oldest launch first
             in_game[p] = account
+            game_started[p] = now
             del pending[account]
+            game_log(f"new pid={p} account={account} (launch order) {describe_command(command)}")
+        elif recently_lost and not re.search(r"browsertrackerid", command, re.I):
+            # Roblox reopened a game by itself (e.g. Reconnect): give it back to that account
+            account = max(recently_lost, key=recently_lost.get)
+            in_game[p] = account
+            game_started[p] = now
+            del recently_lost[account]
+            game_log(f"new pid={p} account={account} (reopened) {describe_command(command)}")
         else:
             foreign.add(p)
+            foreign_with_window.add(p)
+            game_log(f"new pid={p} not from this app {describe_command(command)}")
 
 
 def account_state(name):
     if name in in_game.values():
         return "In game", GREEN
     process = processes.get(name)
-    if (process and process.poll() is None) or name in pending:
+    if name in pending:
         return "Launching...", ACCENT
+    if process and process.poll() is None:
+        return "In launcher", VIOLET  # the Roblox website is open, no game started yet
     return "Ready", MUTED
 
 
@@ -805,7 +1593,15 @@ def show_states():
                 memory["state"] = state_name
                 for w in slot.winfo_children():
                     w.destroy()
-                if state_name == "start":
+                if memory.get("tile"):  # group tile: one wide button
+                    width_px = memory["width"] / (root.winfo_fpixels("1i") / 96)
+                    look = {"start": ("■  Stop", RED, lambda n=name: play_group(n), False),
+                            "idle": ("▶  Play all", GREEN, lambda n=name: play_group(n), False),
+                            "game": ("⏻  Kill", RED, lambda n=name: kill_group(n), False),
+                            "closing": ("Closing...", BORDER, None, True)}[state_name]
+                    button(slot, look[0], look[1], look[2], width_px=width_px, height_px=36,
+                           disabled=look[3]).pack()
+                elif state_name == "start":
                     button(slot, "■  Stop", RED, lambda n=name: play_group(n),
                              width_px=96, height_px=34).pack(side="right")
                 elif state_name == "idle":
@@ -829,6 +1625,10 @@ def show_states():
         try:
             txt, colour = account_state(name)
             avatar.itemconfigure(ring_id, outline=CARD if colour == MUTED else colour)
+            if colour == MUTED:
+                ring_pulse.pop(name, None)
+            else:
+                ring_pulse[name] = colour
             badge.set_state(txt.rstrip("."), colour)
             if hasattr(avatar, "set_mode"):
                 avatar.set_mode("closing" if "account:" + name in closing_groups else
@@ -871,16 +1671,19 @@ def play_group(group_name):
     accounts = [k for k in group.get("accounts", []) if k in existing]  # the group's own order
     url = game_url(group.get("game", "") or game_field.get())
     if not accounts:
-        messagebox.showinfo("Multi Roblox", "This group has no accounts.")
+        notice("This group is empty", "Edit the group and turn on the accounts you want in it.")
         return
     if url is None:
-        messagebox.showwarning("Multi Roblox", "The group's game ID or link is invalid.")
+        notice("The group's game is not valid", "Edit the group and enter a game ID or a Roblox link.")
         return
     sequence.update(group=group_name, queue=accounts, url=url, number=0,
                      delay=max(0, int(group.get("delay", 5))), state="start")
     fast_monitor.set()
     refresh()
     group_step()
+    if not all(k in in_game.values() for k in accounts):
+        launch_screen(accounts, f"Launching {group_name}", group=True,
+                      game=group.get("game", "") or game_field.get())
 
 
 def group_step():
@@ -927,7 +1730,7 @@ def edit_group(old_name=None):
     """Dialog to create or edit a group."""
     sk = root.winfo_fpixels("1i") / 96
     group_data = settings["groups"].get(old_name, {}) if old_name else {}
-    d = tk.Toplevel(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
     d.title("Edit group" if old_name else "New group")
     d.resizable(False, False)
     d.transient(root)
@@ -1067,10 +1870,12 @@ def edit_group(old_name=None):
 
 
 def remove_group(name):
-    if messagebox.askyesno("Multi Roblox", f"Delete group '{name}'? Accounts stay."):
+    def remove():
         settings["groups"].pop(name, None)
         save_settings(settings)
         refresh()
+
+    confirm(f"Delete {name}?", "Only the group is deleted. Its accounts stay.", "Delete", remove)
 
 
 def section_header(txt, right_text=None, action=None, first=False, glyph=None, colour=None,
@@ -1104,24 +1909,179 @@ def panel_position(i, count):
     return "first" if i == 0 else "last" if i == count - 1 else "middle"
 
 
+picture_cache = {}
+
+
+def fit_picture(image, size, cover=False):
+    """Scales a picture to about size pixels: Tk only zooms/shrinks by whole numbers, so
+    the closest fraction (zoom a, then shrink b) is used: not bigger than size, or with
+    cover=True not smaller (for pictures that get cropped)."""
+    w = image.width()
+    if w <= size + 1:
+        return image  # never blown up: that would look blocky
+    best = None
+    for b in range(1, 13):
+        for a in range(1, 5):
+            out = w * a / b
+            if out >= w:
+                continue
+            fits = out >= size if cover else out <= size + 1
+            if fits and (best is None or abs(out - size) < abs(best[0] - size)):
+                best = (out, a, b)
+    if best is None:
+        return image
+    _, a, b = best
+    if a > 1:
+        image = image.zoom(a)
+    if b > 1:
+        image = image.subsample(b)
+    return image
+
+
+def cached_picture(path, size, shape="circle"):
+    """Loads a PNG once, shrinks it to fit size and rounds it (circle or rounded square)."""
+    try:
+        key = (str(path), path.stat().st_mtime, int(size), shape)
+    except OSError:
+        return None
+    if key not in picture_cache:
+        try:
+            image = fit_picture(tk.PhotoImage(file=str(path)), size)
+            if shape == "circle":
+                round_picture(image)
+            else:
+                round_corners(image, int(image.width() * 0.24))
+            picture_cache[key] = image
+        except tk.TclError:
+            picture_cache[key] = None
+    return picture_cache[key]
+
+
+game_icon_requests = set()
+
+
+def group_game_icon(game, size):
+    """The group's game icon if it is already downloaded; otherwise starts the download."""
+    m = re.match(r"([0-9]+)", place_id(game) or "")
+    if not m:
+        return None
+    file_path = GAME_ICONS / f"{m.group(1)}_512.png"
+    old_small = GAME_ICONS / f"{m.group(1)}.png"  # from 1.0.6 test builds
+    if file_path.exists() or old_small.exists():
+        if not file_path.exists() and m.group(1) not in game_icon_requests:
+            game_icon_requests.add(m.group(1))  # get the sharper one in the background
+            threading.Thread(target=lambda: game_icon(game) and avatars.update(changed=True),
+                             daemon=True).start()
+        return cached_picture(file_path if file_path.exists() else old_small, size, "square")
+    if m.group(1) not in game_icon_requests:
+        game_icon_requests.add(m.group(1))
+
+        def download():
+            if game_icon(game):
+                avatars["changed"] = True  # redraws the cards with the icon
+
+        threading.Thread(target=download, daemon=True).start()
+    return None
+
+
+def game_icon_path(game):
+    """Downloaded icon file of the game (big one preferred), or None."""
+    m = re.match(r"([0-9]+)", place_id(game) or "")
+    if not m:
+        return None
+    for name in (f"{m.group(1)}_512.png", f"{m.group(1)}.png"):
+        if (GAME_ICONS / name).exists():
+            return GAME_ICONS / name
+    return None
+
+
+def cover_picture(path, width, height, radius, keep=False):
+    """The game's icon as a tile cover: fills width x height (cropped from the middle),
+    darkened a little and fading into the card colour at the bottom, top corners rounded.
+    Made once per size and kept."""
+    try:
+        key = ("cover", str(path), path.stat().st_mtime, int(width), int(height), BG, CARD, keep)
+    except OSError:
+        return None
+    if key in picture_cache:
+        return picture_cache[key]
+    picture_cache[key] = None
+    try:
+        source = tk.PhotoImage(file=str(path))
+        sw = source.width()
+        # scale so it covers the width (only ever shrinks; a small icon stays as large as it is)
+        if sw > width:
+            source = fit_picture(source, width, cover=True)
+        sw, sh = source.width(), source.height()
+        w, h = min(int(width), sw), min(int(height), sh)
+        x0 = (sw - w) // 2
+        y0 = max(0, min(sh - h, int((sh - h) * 0.35)))  # a bit above the middle
+        rows = source.tk.splitlist(source.tk.call(source.name, "data", "-from", x0, y0,
+                                                  x0 + w, y0 + h))
+        card = [int(CARD[i:i + 2], 16) for i in (1, 3, 5)]
+        shade = [int(BG[i:i + 2], 16) for i in (1, 3, 5)]
+        out = []
+        for y, row in enumerate(rows):
+            t = y / max(1, h - 1)
+            if keep:  # stays visible behind the text: much darker lower down (a scrim, so
+                # the name and avatars are readable on any picture), card colour at the end
+                dark = 0.08 + 0.74 * max(0.0, (t - 0.3) / 0.7) ** 1.1
+                fade = 0.0 if t < 0.88 else ((t - 0.88) / 0.12) ** 1.3
+            else:
+                fade = 0.0 if t < 0.45 else ((t - 0.45) / 0.55) ** 1.4  # into the card colour
+                dark = 0.18
+            pixels = []
+            for px in source.tk.splitlist(row):
+                r_, g_, b_ = int(px[1:3], 16), int(px[3:5], 16), int(px[5:7], 16)
+                r_ += (shade[0] - r_) * dark
+                g_ += (shade[1] - g_) * dark
+                b_ += (shade[2] - b_) * dark
+                r_ += (card[0] - r_) * fade
+                g_ += (card[1] - g_) * fade
+                b_ += (card[2] - b_) * fade
+                pixels.append(f"#{int(r_):02x}{int(g_):02x}{int(b_):02x}")
+            out.append("{" + " ".join(pixels) + "}")
+        cover = tk.PhotoImage(width=w, height=h)
+        cover.put(" ".join(out))
+        for y in range(min(radius, h)):  # rounded top corners
+            dy = radius - y
+            cut = int(radius - math.sqrt(max(0, radius * radius - dy * dy)))
+            for x in range(cut):
+                cover.tk.call(cover.name, "transparency", "set", x, y, 1)
+                cover.tk.call(cover.name, "transparency", "set", w - 1 - x, y, 1)
+        picture_cache[key] = cover
+    except (tk.TclError, ValueError):
+        pass
+    return picture_cache[key]
+
+
 def avatar_stack(parent, names, sk, most=4):
-    """Small overlapping circles with the first letter of each account."""
-    size = int(20 * sk)
-    step = int(size * 0.62)
+    """Small overlapping account avatars (or first letters) for the group cards."""
+    size = int(22 * sk)
+    step = int(size * 0.66)
     shown = names[:most]
     extra = len(names) - len(shown)
-    w = size + step * (len(shown) - 1 + (1 if extra else 0)) + 2
-    c = tk.Canvas(parent, width=w, height=size + 2, bg=CARD, highlightthickness=0)
+    w = size + step * (len(shown) - 1 + (1 if extra else 0)) + 4
+    c = tk.Canvas(parent, width=w, height=size + 4, bg=CARD, highlightthickness=0)
+    c.images = []
     for i, k in enumerate(shown):
-        x = 1 + i * step
+        x = 2 + i * step
         colour = AVATAR_COLOURS[sum(map(ord, k)) % len(AVATAR_COLOURS)]
-        c.create_oval(x, 1, x + size, 1 + size, fill=colour, outline=CARD, width=2)
-        c.create_text(x + size / 2, 1 + size / 2, text=k[0].upper(), fill="white",
-                      font=("Segoe UI", 7, "bold"))
+        picture = cached_picture(ACCOUNTS / k / "avatar.png", size - 2)
+        c.create_oval(x - 1, 1, x + size + 1, 3 + size, fill=CARD, outline="")
+        c.create_oval(x, 2, x + size, 2 + size, outline="",
+                      fill=mix(CARD, colour, 0.35) if picture else colour)
+        if picture:
+            c.create_image(x + size / 2, 2 + size / 2, image=picture)
+            c.images.append(picture)
+        else:
+            c.create_text(x + size / 2, 2 + size / 2, text=k[0].upper(), fill="white",
+                          font=("Segoe UI", 7, "bold"))
     if extra:
-        x = 1 + len(shown) * step
-        c.create_oval(x, 1, x + size, 1 + size, fill=BORDER, outline=CARD, width=2)
-        c.create_text(x + size / 2, 1 + size / 2, text=f"+{extra}", fill=TEXT,
+        x = 2 + len(shown) * step
+        c.create_oval(x - 1, 1, x + size + 1, 3 + size, fill=CARD, outline="")
+        c.create_oval(x, 2, x + size, 2 + size, fill=BORDER, outline="")
+        c.create_text(x + size / 2, 2 + size / 2, text=f"+{extra}", fill=TEXT,
                       font=("Segoe UI", 7, "bold"))
     return c
 
@@ -1142,9 +2102,14 @@ def group_cards(sk):
                                     position=panel_position(i, len(names)))
         c.pack(fill="x", pady=(5 if i == 0 else 0, 5 if i == len(names) - 1 else 0))
         icon = tk.Canvas(inner, width=d, height=d, bg=CARD, highlightthickness=0)
-        rounded_rect(icon, 1, 1, d - 1, d - 1, int(d * 0.34), fill=mix(CARD, VIOLET, 0.22),
-                     outline="")
-        icon.create_text(d // 2, d // 2, text="◈", fill=VIOLET, font=("Segoe UI Symbol", 15))
+        picture = group_game_icon(g.get("game", ""), d)
+        if picture:  # the game's own icon
+            icon.create_image(d // 2, d // 2, image=picture)
+            icon.image = picture
+        else:
+            rounded_rect(icon, 1, 1, d - 1, d - 1, int(d * 0.34), fill=mix(CARD, VIOLET, 0.22),
+                         outline="")
+            icon.create_text(d // 2, d // 2, text="◈", fill=VIOLET, font=("Segoe UI Symbol", 15))
         icon.pack(side="left")
         button(inner, "✕", BORDER, lambda n=name: remove_group(n), width_px=34, height_px=34,
                  hover=RED).pack(side="right")
@@ -1158,13 +2123,14 @@ def group_cards(sk):
                  fg=TEXT, font=("Segoe UI", 12, "bold")).pack(anchor="w")
         n = len(g["accounts"])
         main = g.get("main") if g.get("main") in g["accounts"] else None
-        description = f"{n} account{'s' if n != 1 else ''}"
-        if main:
-            description += "  ·  ★ " + (main if len(main) <= 8 else main[:7] + "…")
+        # the avatars already show who is in the group: the text stays short
+        description = (("★ " + (main if len(main) <= 10 else main[:9] + "…")) if main
+                       else f"{n} account{'s' if n != 1 else ''}")
         row2 = tk.Frame(txt, bg=CARD)
         row2.pack(anchor="w", pady=(2, 0))
         avatar_stack(row2, g["accounts"], sk).pack(side="left", padx=(0, 6))
-        subtitle = tk.Label(row2, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+        subtitle = tk.Label(row2, text=description, bg=CARD, fg=MUTED, font=("Segoe UI", 9),
+                            anchor="w")
         subtitle.pack(side="left")
         group_states[name] = (c, subtitle, description, slot, {"state": None})
         hook_hover(inner)
@@ -1276,7 +2242,7 @@ def time_today(account):
 
 def show_stats():
     sk = root.winfo_fpixels("1i") / 96
-    o = tk.Toplevel(root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
+    o = Window(root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
     o.title("Play time")
     o.resizable(False, False)
     o.transient(root)
@@ -1327,7 +2293,7 @@ def show_stats():
 def game_name(game):
     """Game name from Roblox's public API (None if unknown)."""
     import urllib.request
-    m = re.search(r"(?:^|/games/)([0-9]{3,})", game)
+    m = re.match(r"([0-9]+)", place_id(game) or "")
     if not m:
         return None
     try:
@@ -1342,16 +2308,88 @@ def game_name(game):
         return None
 
 
+GAME_ICONS = DATA_DIR / "game_icons"
+
+
+def place_id(game):
+    """Place id from a game ID, a game link or a share link already opened once."""
+    m = re.search(r"(?:^|/games/)([0-9]{3,})", game or "")
+    if m:
+        return m.group(1)
+    share = re.search(r"roblox\.com/share(?:-links)?\?.*?\bcode=([A-Za-z0-9]{6,64})", game or "")
+    if share:
+        try:
+            found = json.loads(SHARE_LINKS.read_text(encoding="utf-8")).get(share.group(1))
+            return found if re.fullmatch(r"[0-9]{3,}", str(found)) else None
+        except (OSError, ValueError, AttributeError):
+            return None
+    return None
+
+
+def game_icon(game):
+    """Path of the game's icon (downloaded once from Roblox and cached), or None."""
+    import urllib.request
+    place = place_id(game)
+    if not place:
+        return None  # a share link that was never opened yet
+    m = re.match(r"([0-9]+)", place)
+    file_path = GAME_ICONS / f"{m.group(1)}_512.png"
+    if file_path.exists() and time.time() - file_path.stat().st_mtime < 7 * 86400:
+        return file_path
+    try:
+        def fetch(url):
+            with urllib.request.urlopen(urllib.request.Request(
+                    url, headers={"User-Agent": "MultiRoblox"}), timeout=8) as response:
+                return json.loads(response.read().decode("utf-8"))
+        universe = fetch(f"https://apis.roblox.com/universes/v1/places/{m.group(1)}/universe")
+        url = None
+        for size in ("512x512", "150x150"):  # big for the tile cover, small as a fallback
+            try:
+                data = fetch("https://thumbnails.roblox.com/v1/games/icons?universeIds="
+                             f"{int(universe['universeId'])}&size={size}&format=Png"
+                             "&isCircular=false")
+                url = data["data"][0]["imageUrl"]
+                if url:
+                    break
+            except Exception:
+                continue
+        if not re.match(r"https://[a-z0-9.-]+\.rbxcdn\.com/", url or ""):
+            return None
+        with urllib.request.urlopen(urllib.request.Request(
+                url, headers={"User-Agent": "MultiRoblox"}), timeout=8) as response:
+            picture = response.read(2_000_000)
+        if not picture.startswith(b"\x89PNG"):
+            return None
+        GAME_ICONS.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(picture)
+        return file_path
+    except Exception:
+        return file_path if file_path.exists() else None
+
+
+def round_corners(image, radius):
+    """Makes the corners of a picture transparent (rounded square)."""
+    w, h = image.width(), image.height()
+    for y in range(h):
+        for x in range(w):
+            dx = max(radius - x, x - (w - 1 - radius), 0)
+            dy = max(radius - y, y - (h - 1 - radius), 0)
+            if dx * dx + dy * dy > radius * radius:
+                image.tk.call(image.name, "transparency", "set", x, y, 1)
+    return image
+
+
 def save_favourite():
     game = game_field.get().strip()
     if not game:
         status.set("Type a game ID or link first, then press ★.")
         return
     if game_url(game) is None:
-        messagebox.showwarning("Multi Roblox", "Enter a game ID or a https://www.roblox.com/ link.")
+        notice("That is not a game", "Enter a game ID or a link that starts with "
+               "https://www.roblox.com/")
         return
     sk = root.winfo_fpixels("1i") / 96
-    d = tk.Toplevel(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
     d.title("Save favourite")
     d.resizable(False, False)
     d.transient(root)
@@ -1503,12 +2541,8 @@ def close_processes(name, pids, key=None):
     closing_groups.add(key)
     show_states()
     status.set(f"Closing {name}...")
-    try:
-        u32 = ctypes.windll.user32
-        for hwnd in game_windows(pids):
-            u32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-    except Exception:
-        pass
+    # No polite WM_CLOSE: a normally closed Roblox starts a helper in the system tray, and
+    # that helper being ended later makes every next game start crash (Roblox bug).
 
     def finish_off():
         killed, orphans = [], []
@@ -1532,18 +2566,8 @@ def close_processes(name, pids, key=None):
                 taskkill(pid)
                 killed.append(pid)
             time.sleep(1)
-        # leftovers: Roblox processes with no window that no other running game owns
-        # (only when nothing is being launched, so a starting game is never touched)
-        if not pending and not sequence:
-            try:
-                all_items = {p for p, _ in list_games()}
-                with_window = pids_with_windows(all_items)
-                others = {p for p, k in in_game.items() if p not in pids}
-                orphans = [p for p in all_items if p not in with_window and p not in others]
-                for pid in orphans:
-                    taskkill(pid)
-            except Exception:
-                pass
+        # Roblox processes without a window are never touched: that is Roblox's own tray
+        # helper, and ending it breaks the next game start.
         try:
             with open(DATA_DIR / "lag.log", "a", encoding="utf-8") as file_path:
                 file_path.write(f"\n=== Kill {name} {time.strftime('%H:%M:%S')}: group={sorted(pids)} "
@@ -1566,31 +2590,79 @@ def close_processes(name, pids, key=None):
         status.set(f"{name}: games closed.")
 
     finished = threading.Event()
-    root.after(2000, lambda: (threading.Thread(target=finish_off, daemon=True).start(), done()))
+    root.after(100, lambda: (threading.Thread(target=finish_off, daemon=True).start(), done()))
 
 
-def confirm(title_text, txt, button_text, action):
-    """Small dark confirmation dialog."""
+def confirm(title_text, txt, button_text, action, colour=None, cancel="Cancel"):
+    """Question card inside the app. action() runs after a yes. cancel=None: only one button."""
     sk = root.winfo_fpixels("1i") / 96
-    d = tk.Toplevel(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
+    d = Window(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
     d.title("Multi Roblox")
-    d.resizable(False, False)
-    d.transient(root)
-    tk.Label(d, text=title_text, bg=BG, fg=TEXT, font=("Segoe UI", 14, "bold")).pack(anchor="w")
-    tk.Label(d, text=txt, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
-             wraplength=int(330 * sk)).pack(anchor="w", pady=(4, 0))
+    tk.Label(d, text=title_text, bg=BG, fg=TEXT, font=("Segoe UI", 14, "bold"), justify="left",
+             wraplength=int(340 * sk)).pack(anchor="w")
+    if txt:
+        tk.Label(d, text=txt, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
+                 wraplength=int(340 * sk)).pack(anchor="w", pady=(4, 0))
     row_frame = tk.Frame(d, bg=BG)
     row_frame.pack(fill="x", pady=(18, 0))
-    button(row_frame, button_text, RED, lambda: (d.destroy(), action()), width_px=124,
-             height_px=38).pack(side="right")
-    button(row_frame, "Cancel", BORDER, d.destroy, width_px=86, height_px=38).pack(side="right", padx=8)
+
+    def yes(_e=None):
+        d.destroy()
+        if action:
+            action()
+
+    wide = max(92, 44 + 8 * len(button_text))
+    button(row_frame, button_text, colour or RED, yes, width_px=wide, height_px=38).pack(
+        side="right")
+    if cancel:
+        button(row_frame, cancel, BORDER, d.destroy, width_px=max(86, 40 + 8 * len(cancel)),
+               height_px=38).pack(side="right", padx=8)
+    if colour:  # Enter answers harmless questions only, never "delete" or "close"
+        d.bind("<Return>", yes)
     d.bind("<Escape>", lambda e: d.destroy())
+    d.focus_set()
+
+
+def notice(title_text, txt=""):
+    """Message card inside the app with an OK button."""
+    confirm(title_text, txt, "OK", None, colour=ACCENT, cancel=None)
+
+
+def startup_box(title_text, txt, yes="OK", no=None):
+    """The same card as a small dark window, for messages before the app window exists.
+    Returns True for the main button."""
+    sk = root.winfo_fpixels("1i") / 96
+    answer = [False]
+    d = tk.Toplevel(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
+    d.withdraw()
+    d.title("Multi Roblox")
+    d.resizable(False, False)
+    tk.Label(d, text=title_text, bg=BG, fg=TEXT, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    tk.Label(d, text=txt, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
+             wraplength=int(380 * sk)).pack(anchor="w", pady=(4, 0))
+    row_frame = tk.Frame(d, bg=BG)
+    row_frame.pack(fill="x", pady=(18, 0))
+
+    def pick(value):
+        answer[0] = value
+        d.destroy()
+
+    button(row_frame, yes, ACCENT, lambda: pick(True), width_px=max(92, 44 + 8 * len(yes)),
+           height_px=38).pack(side="right")
+    if no:
+        button(row_frame, no, BORDER, lambda: pick(False), width_px=max(86, 40 + 8 * len(no)),
+               height_px=38).pack(side="right", padx=8)
+    d.bind("<Return>", lambda e: pick(True))
+    d.bind("<Escape>", lambda e: pick(False))
     d.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - d.winfo_reqwidth()) // 2
-    y = root.winfo_rooty() + (root.winfo_height() - d.winfo_reqheight()) // 2
-    d.geometry(f"+{max(0, x)}+{max(0, y)}")
+    d.geometry(f"+{(d.winfo_screenwidth() - d.winfo_reqwidth()) // 2}"
+               f"+{(d.winfo_screenheight() - d.winfo_reqheight()) // 3}")
     dark_title_bar(d)
-    d.grab_set()
+    d.deiconify()
+    d.lift()
+    d.focus_force()
+    root.wait_window(d)
+    return answer[0]
 
 
 def ordered_accounts():
@@ -1777,9 +2849,9 @@ def round_picture(image):
     return image
 
 
-def add_tile(parent, sk):
-    """Empty slot next to the last account: a dashed "Add account" tile."""
-    c = tk.Canvas(parent, height=int(232 * sk), bg=BG, highlightthickness=0, cursor="hand2")
+def add_tile(parent, sk, label="Add account", action=None):
+    """Empty slot next to the last tile: a dashed "Add ..." tile."""
+    c = tk.Canvas(parent, height=int(248 * sk), bg=BG, highlightthickness=0, cursor="hand2")
     hover = [False]
 
     def draw(_e=None):
@@ -1794,7 +2866,7 @@ def add_tile(parent, sk):
         c.create_oval(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2,
                       fill=mix(CARD, ACCENT, 0.25), outline="")
         c.create_text(cx, cy - 1, text="+", fill=ACCENT, font=("Segoe UI", 18, "bold"))
-        c.create_text(cx, cy + d / 2 + int(16 * sk), text="Add account", fill=TEXT_2,
+        c.create_text(cx, cy + d / 2 + int(16 * sk), text=label, fill=TEXT_2,
                       font=("Segoe UI", 10, "bold"))
 
     def set_hover(on):
@@ -1804,39 +2876,53 @@ def add_tile(parent, sk):
     c.bind("<Configure>", draw)
     c.bind("<Enter>", lambda e: set_hover(True))
     c.bind("<Leave>", lambda e: set_hover(False))
-    c.bind("<Button-1>", lambda e: add_account())
+    c.bind("<Button-1>", lambda e: (action or add_account)())
     return c
 
 
+class TileStatus:
+    """Status + play-time pills drawn on an account tile (used like Badge / Label)."""
+
+    def __init__(self, canvas, sk, relayout):
+        self.c, self.sk, self.relayout = canvas, sk, relayout
+        self.state = ("Ready", MUTED)
+        self.time = ""
+
+    # Badge-like
+    def set_state(self, txt, colour):
+        if self.state != (txt, colour):
+            self.state = (txt, colour)
+            self.relayout()
+
+    # Label-like (play time)
+    def configure(self, text=None, **_):
+        if text is not None and text != self.time:
+            self.time = text
+            self.relayout()
+
+
 def account_tile(parent, name, index, sk):
-    """Profile-style account tile: colour band, round avatar, name, status and Play."""
+    """Account tile: colour band with a soft glow, big round avatar, name and nick, status
+    and play-time pills, and a wide Play / Kill button. Text is drawn on the tile itself."""
     colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
-    h = int(232 * sk)
-    band_h = int(62 * sk)
-    d = int(66 * sk)  # avatar
+    h = int(248 * sk)
+    band_h = int(78 * sk)
+    d = int(78 * sk)  # avatar
     rr = int(15 * sk)
     c = tk.Canvas(parent, height=h, bg=BG, highlightthickness=0, cursor="fleur")
     state = {"base": BORDER, "hover": False}
-    band_top = mix(CARD, colour, 0.55)
-
-    # widgets that live inside the tile
-    info = tk.Frame(c, bg=CARD)
+    band_top = mix(CARD, colour, 0.62)
+    chip = mix("#000000", BG, 0.55)
     shown_name = name if len(name) <= 14 else name[:13] + "…"
-    tk.Label(info, text=shown_name, bg=CARD, fg=TEXT, font=("Segoe UI", 12, "bold")).pack()
     nick = account_profile(name).get("name", "")
     if nick and nick.lower() != name.lower():
-        nick_txt, nick_fg = "@" + (nick if len(nick) <= 18 else nick[:17] + "…"), MUTED
+        nick_txt, nick_fg = "@" + (nick if len(nick) <= 18 else nick[:17] + "…"), TEXT_2
     elif nick:
-        nick_txt, nick_fg = "Roblox account", FAINT
+        nick_txt, nick_fg = "Roblox account", MUTED
     else:
-        nick_txt, nick_fg = "Not played yet", FAINT
-    tk.Label(info, text=nick_txt, bg=CARD, fg=nick_fg, font=("Segoe UI", 8)).pack()
-    status_row = tk.Frame(c, bg=CARD)
-    badge = Badge(status_row)
-    badge.centred = True
-    badge.pack()
-    extra = tk.Label(status_row, text="", bg=CARD, fg=FAINT, font=("Segoe UI", 8))
-    extra.pack()
+        nick_txt, nick_fg = "Not played yet", MUTED
+    name_id = c.create_text(0, 0, text=shown_name, fill=TEXT, font=("Segoe UI", 13, "bold"))
+    nick_id = c.create_text(0, 0, text=nick_txt, fill=nick_fg, font=("Segoe UI", 9))
     play_holder = tk.Frame(c, bg=CARD)
     mode = {"now": "play", "width": 0}
     looks = {"play": ("▶  Play", GREEN), "kill": ("⏻  Kill", RED), "closing": ("Closing...", BORDER)}
@@ -1847,51 +2933,75 @@ def account_tile(parent, name, index, sk):
         elif mode["now"] == "kill":
             kill_account(name)
 
-    play_btn = button(play_holder, "▶  Play", GREEN, press, width_px=150, height_px=36)
+    play_btn = button(play_holder, "▶  Play", GREEN, press, width_px=150, height_px=38)
     play_btn.pack()
-    info_id = c.create_window(0, 0, window=info, anchor="n")
-    status_id = c.create_window(0, 0, window=status_row, anchor="n")
     play_id = c.create_window(0, 0, window=play_holder, anchor="s")
-
-    image = None
-    if (ACCOUNTS / name / "avatar.png").exists():
-        try:
-            image = round_picture(tk.PhotoImage(file=str(ACCOUNTS / name / "avatar.png")))
-            if image.width() > d:  # never bigger than the circle
-                image = image.subsample(max(1, -(-image.width() // d)))
-        except tk.TclError:
-            image = None
+    image = small_avatar(name, d)  # loaded and rounded once, then cached
     c.image = image
+    geo = {"w": 0, "cx": 0, "cy": 0}
+
+    def layout_pills():
+        """Status pill (+ play-time pill) centred above the button."""
+        w = geo["w"]
+        if w < 20:
+            return
+        c.delete("pills")
+        txt, col = status.state
+        f = ("Segoe UI", 8, "bold")
+        ph = int(22 * sk)
+        pad = int(10 * sk)
+        y = h - int(12 * sk) - int(38 * sk) - int(10 * sk) - ph / 2
+        label = "●  " + txt
+        sw = int(c.tk.call("font", "measure", f, label)) + 2 * pad
+        tw = (int(c.tk.call("font", "measure", f, status.time)) + 2 * pad) if status.time else 0
+        gap = int(6 * sk) if tw else 0
+        x = (w - (sw + gap + tw)) / 2
+        rounded_rect(c, x, y - ph / 2, x + sw, y + ph / 2, ph / 2,
+                     fill=mix(CARD, col, 0.2), outline="", tags="pills")
+        c.create_text(x + sw / 2, y, text=label, fill=col if col != MUTED else TEXT_2,
+                      font=f, tags="pills")
+        if tw:
+            x2 = x + sw + gap
+            rounded_rect(c, x2, y - ph / 2, x2 + tw, y + ph / 2, ph / 2,
+                         fill=mix(CARD, BORDER, 0.8), outline="", tags="pills")
+            c.create_text(x2 + tw / 2, y, text=status.time, fill=TEXT_2, font=f, tags="pills")
+
+    status = TileStatus(c, sk, layout_pills)
 
     def draw(_e=None):
         w = c.winfo_width()
         if w < 20:
             return
+        geo["w"] = w
         c.delete("bg")
         rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="", tags="bg")
-        # colour band with a soft fade, following the rounded top corners
-        for y in range(1, band_h, 2):
-            t = y / band_h
-            inset = 0
-            if y < rr:
-                inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2))
+        # colour band that fades into the card, following the rounded top corners
+        for y in range(1, band_h + int(20 * sk), 2):
+            t = y / (band_h + 20 * sk)
+            inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2)) if y < rr else 0
             c.create_line(1 + inset, y, w - 1 - inset, y, width=2, tags="bg",
-                          fill=mix(band_top, CARD, t ** 1.6))
+                          fill=mix(band_top, CARD, t ** 1.4))
+        cx, cy = w / 2, band_h
+        geo["cx"], geo["cy"] = cx, cy
         rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill="", tags=("bg", "outline"),
                      outline=ACCENT if state["base"] == ACCENT else
                      (BORDER_HOVER if state["hover"] else state["base"]))
-        # number chip and remove button on the band
-        c.create_text(int(14 * sk), int(16 * sk), text=f"#{index}", anchor="w",
-                      fill=TEXT_2, font=("Segoe UI", 9, "bold"), tags="bg")
+        # number pill and remove button
+        nf = ("Segoe UI", 8, "bold")
+        nw = int(c.tk.call("font", "measure", nf, f"#{index}")) + int(14 * sk)
         bs = int(24 * sk)
-        x2, y1 = w - int(10 * sk), int(8 * sk)
-        c.create_oval(x2 - bs, y1, x2, y1 + bs, fill=mix(band_top, BG, 0.45), outline="",
+        y1 = int(9 * sk)
+        rounded_rect(c, int(10 * sk), y1, int(10 * sk) + nw, y1 + bs, bs / 2, fill=chip,
+                     outline=mix(chip, "#ffffff", 0.18), tags="bg")
+        c.create_text(int(10 * sk) + nw / 2, y1 + bs / 2, text=f"#{index}", fill="#ffffff",
+                      font=nf, tags="bg")
+        x2 = w - int(10 * sk)
+        c.create_oval(x2 - bs, y1, x2, y1 + bs, fill=chip, outline=mix(chip, "#ffffff", 0.18),
                       tags=("bg", "remove", "remove_bg"))
-        c.create_text(x2 - bs / 2, y1 + bs / 2, text="✕", fill=TEXT_2,
+        c.create_text(x2 - bs / 2, y1 + bs / 2, text="✕", fill="#ffffff",
                       font=("Segoe UI Symbol", 9), tags=("bg", "remove"))
-        # avatar overlapping the band
-        cx, cy = w / 2, band_h + int(4 * sk)
-        c.create_oval(cx - d / 2 - 4, cy - d / 2 - 4, cx + d / 2 + 4, cy + d / 2 + 4,
+        # avatar with a card-coloured ring around it
+        c.create_oval(cx - d / 2 - 5, cy - d / 2 - 5, cx + d / 2 + 5, cy + d / 2 + 5,
                       fill=CARD, outline="", tags="bg")
         c.create_oval(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2, outline="", tags="bg",
                       fill=mix(CARD, colour, 0.35) if image else colour)
@@ -1899,21 +3009,24 @@ def account_tile(parent, name, index, sk):
             c.create_image(cx, cy, image=image, tags="bg")
         else:
             c.create_text(cx, cy, text=name[0].upper(), fill="white",
-                          font=("Segoe UI", 20, "bold"), tags="bg")
-        c.coords(ring_id, cx - d / 2 - 2, cy - d / 2 - 2, cx + d / 2 + 2, cy + d / 2 + 2)
+                          font=("Segoe UI", 24, "bold"), tags="bg")
+        c.coords(ring_id, cx - d / 2 - 2.5, cy - d / 2 - 2.5, cx + d / 2 + 2.5, cy + d / 2 + 2.5)
         c.tag_lower("bg")
-        c.coords(info_id, w / 2, cy + d / 2 + int(8 * sk))
-        c.coords(status_id, w / 2, cy + d / 2 + int(52 * sk))
-        c.coords(play_id, w / 2, h - int(12 * sk))
+        c.coords(name_id, cx, cy + d / 2 + int(18 * sk))
+        c.coords(nick_id, cx, cy + d / 2 + int(38 * sk))
+        layout_pills()
+        c.coords(play_id, cx, h - int(12 * sk))
         mode["width"] = w - int(28 * sk)
         stretch_button(play_btn, mode["width"], *looks[mode["now"]], press)
 
-    ring_id = c.create_oval(0, 0, 1, 1, outline=CARD, width=3)
+    ring_id = c.create_oval(0, 0, 1, 1, outline=CARD, width=max(3, int(3 * sk)))
     c.bind("<Configure>", draw)
-    c.tag_bind("remove", "<Enter>", lambda e: (c.itemconfigure("remove_bg", fill=RED),
+    c.tag_bind("remove", "<Enter>", lambda e: ([fade_colour(c, i, RED) for i in
+                                                c.find_withtag("remove_bg")],
                                                c.configure(cursor="hand2")))
-    c.tag_bind("remove", "<Leave>", lambda e: (c.itemconfigure(
-        "remove_bg", fill=mix(band_top, BG, 0.45)), c.configure(cursor="fleur")))
+    c.tag_bind("remove", "<Leave>", lambda e: ([fade_colour(c, i, chip)
+                                                for i in c.find_withtag("remove_bg")],
+                                               c.configure(cursor="fleur")))
     c.tag_bind("remove", "<ButtonRelease-1>", lambda e: (dragging.clear(),
                                                          remove_account(name)))
 
@@ -1929,8 +3042,9 @@ def account_tile(parent, name, index, sk):
         on = inside()
         if on != state["hover"]:
             state["hover"] = on
-            c.itemconfigure("outline", outline=ACCENT if state["base"] == ACCENT else
-                            (BORDER_HOVER if on else state["base"]))
+            for item in c.find_withtag("outline"):
+                fade_colour(c, item, ACCENT if state["base"] == ACCENT else
+                            (BORDER_HOVER if on else state["base"]), "outline")
 
     def set_outline(colour_):
         state["base"] = colour_
@@ -1945,16 +3059,418 @@ def account_tile(parent, name, index, sk):
 
     c.set_outline = set_outline
     c.set_mode = set_mode
-    for w in (c, info, status_row, play_holder, *info.winfo_children(),
-              *status_row.winfo_children(), play_btn):
+    for w in (c, play_holder, play_btn):
         w.bind("<Enter>", lambda e: c.after_idle(hover_check), add="+")
         w.bind("<Leave>", lambda e: c.after_idle(hover_check), add="+")
-    states[name] = (c, ring_id, badge, extra, "")
+    states[name] = (c, ring_id, status, status, "")
     draggable(c, name, skip=(play_holder,))
     return c
 
 
-def refresh():
+tab_view = {"keys": None, "items": {}, "pos": 0.0, "hover": None, "width": 0,
+            "busy": False, "canvas": None}
+
+
+def tab_bar(sk, tabs, current):
+    """Segmented control (Accounts / Groups / Clicker) fixed above the list.
+    It is built once; later calls only update the labels. Hover and sliding change
+    colours and positions only (redrawing under the mouse would freeze the app)."""
+    v = tab_view
+    keys = [k for k, _ in tabs]
+    h = int(40 * sk)
+    if not tabs_holder.winfo_ismapped():
+        tabs_holder.pack(fill="x", padx=22, pady=(0, 6), before=area)
+    if v["keys"] != keys or not v["canvas"] or not v["canvas"].winfo_exists():
+        for w in tabs_holder.winfo_children():
+            w.destroy()
+        c = tk.Canvas(tabs_holder, height=h, bg=BG, highlightthickness=0)
+        c.pack(fill="x")
+        v.update(keys=keys, items={}, width=0, canvas=c, busy=False, hover=None,
+                 pos=float(keys.index(current)))
+        c.bind("<Configure>", lambda e: build())
+        c.bind("<Motion>", lambda e: motion(e))
+        c.bind("<Leave>", lambda e: leave())
+        c.bind("<Button-1>", lambda e: click(e))
+    v["labels"] = dict(tabs)
+    v["current"] = current
+    if time.perf_counter() > v.get("until", 0):  # not in the middle of a slide
+        v["pos"] = float(keys.index(current))
+    c = v["canvas"]
+
+    def segment(i):
+        seg = (v["width"] - 8) / len(v["keys"])
+        return 4 + seg * i, seg
+
+    def build():
+        w = c.winfo_width()
+        if w < 40 or w == v["width"]:
+            return
+        v["width"] = w
+        c.delete("all")
+        rounded_rect(c, 1, 1, w - 1, h - 1, int(12 * sk), fill=CARD, outline=BORDER)
+        x, seg = segment(v["pos"])
+        v["items"] = {"pill": rounded_rect(c, x, 4, x + seg, h - 4, int(9 * sk), fill=ACCENT,
+                                           outline="")}
+        for i, key in enumerate(v["keys"]):
+            sx, seg = segment(i)
+            v["items"][key] = c.create_text(sx + seg / 2, h / 2, text=v["labels"][key],
+                                            font=("Segoe UI", 9, "bold"))
+        paint()
+
+    def paint():
+        if not v["items"]:
+            return
+        for i, key in enumerate(v["keys"]):
+            on = abs(v["pos"] - i) < 0.5
+            c.itemconfigure(v["items"][key], text=v["labels"][key], fill="white" if on else
+                            (TEXT if v["hover"] == key else MUTED))
+
+    def move_pill():
+        if v["items"]:
+            x, seg = segment(v["pos"])
+            c.coords(v["items"]["pill"], *rounded_points(x, 4, x + seg, h - 4, int(9 * sk)))
+
+    def key_at(x):
+        if v["width"] < 40:
+            return None
+        i = int((x - 4) // ((v["width"] - 8) / len(v["keys"])))
+        return v["keys"][i] if 0 <= i < len(v["keys"]) else None
+
+    def motion(e):
+        key = key_at(e.x)
+        if key != v["hover"]:
+            v["hover"] = key
+            c.configure(cursor="hand2" if key and key != v["current"] else "")
+            paint()
+
+    def leave():
+        if v["hover"] is not None:
+            v["hover"] = None
+            paint()
+
+    def click(e):
+        key = key_at(e.x)
+        if not key or key == v["current"]:
+            return
+        start, end = v["pos"], float(v["keys"].index(key))
+        v["current"] = key
+        c.configure(cursor="")
+        settings["tab"] = key
+        save_settings(settings)
+        v["anim"] = v.get("anim", 0) + 1
+        v["until"] = time.perf_counter() + TAB_ANIMATION_MS / 1000 + 0.05
+        mine = v["anim"]
+
+        def step(k):
+            if v["anim"] == mine:
+                v["pos"] = start + (end - start) * k
+                move_pill()
+                paint()
+
+        animate(TAB_ANIMATION_MS, step)
+        show_tab(key, 1 if end > start else -1)
+
+    v["paint"] = paint
+    v["move_pill"] = move_pill
+    if v["items"]:
+        move_pill()
+        paint()
+    else:
+        c.after_idle(build)
+
+
+def picture_colour(image):
+    """Average colour of the middle of a picture (for the group tile's band)."""
+    try:
+        w, h = image.width(), image.height()
+        total, n = [0, 0, 0], 0
+        for y in range(h // 4, h * 3 // 4, max(1, h // 10)):
+            for x in range(w // 4, w * 3 // 4, max(1, w // 10)):
+                px = image.get(x, y)
+                if isinstance(px, str):
+                    px = [int(v) for v in px.split()]
+                for k in range(3):
+                    total[k] += px[k]
+                n += 1
+        if n:
+            return "#" + "".join(f"{int(v / n):02x}" for v in total)
+    except Exception:
+        pass
+    return None
+
+
+class CanvasText:
+    """A canvas text item that can be used like a Label (configure/cget text and fg)."""
+
+    def __init__(self, canvas, item, relayout=None):
+        self.canvas, self.item, self.relayout = canvas, item, relayout
+
+    def configure(self, text=None, fg=None):
+        if fg == MUTED:
+            fg = TEXT_2  # over a picture the normal grey is too dark
+        if text is not None:
+            self.canvas.itemconfigure(self.item, text=text)
+        if fg is not None:
+            self.canvas.itemconfigure(self.item, fill=fg)
+        if self.relayout:
+            self.relayout()
+
+    def cget(self, option):
+        return self.canvas.itemcget(self.item, "fill" if option == "fg" else option)
+
+
+def group_tile(parent, name, g, sk):
+    """Group tile: the game's icon as a cover behind everything down to the button, with
+    the name, account avatars and status drawn over it, and a big Play all / Kill button."""
+    h = int(244 * sk)
+    rr = int(15 * sk)
+    bottom_h = int(58 * sk)  # solid area for the button
+    cover_h = h - bottom_h
+    c = tk.Canvas(parent, height=h, bg=BG, highlightthickness=0)
+    state = {"base": BORDER, "hover": False}
+    group_game_icon(g.get("game", ""), 10)  # starts the download if it is missing
+    icon_file = game_icon_path(g.get("game", ""))
+    accounts = g.get("accounts", [])
+    n = len(accounts)
+    main = g.get("main") if g.get("main") in accounts else None
+    description = (("★ " + (main if len(main) <= 10 else main[:9] + "…")) if main
+                   else f"{n} account{'s' if n != 1 else ''}")
+    title = name if len(name) <= 18 else name[:17] + "…"
+    outline_offsets = [(dx, dy) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2)
+                       if (dx, dy) != (0, 0) and abs(dx) + abs(dy) <= 3]
+    title_outline = [c.create_text(0, 0, text=title, fill="#05060a",
+                                   font=("Segoe UI", 14, "bold")) for _ in outline_offsets]
+    title_id = c.create_text(0, 0, text=title, fill="#ffffff", font=("Segoe UI", 14, "bold"))
+    sub_outline = c.create_text(0, 0, text=description, fill="#05060a", anchor="w",
+                                font=("Segoe UI", 9, "bold"))
+    sub_id = c.create_text(0, 0, text=description, fill=TEXT_2, anchor="w",
+                           font=("Segoe UI", 9, "bold"))
+    slot = tk.Frame(c, bg=CARD)
+    slot_id = c.create_window(0, 0, window=slot, anchor="s")
+    memory = {"state": None, "tile": True, "width": 150}
+    look = {"chip": mix("#000000", BG, 0.55), "w": 0}
+    av = int(22 * sk)
+    step_x = int(av * 0.66)
+    shown = accounts[:4]
+    extra = n - len(shown)
+    stack_w = (av + step_x * (len(shown) - 1 + (1 if extra else 0))) if shown else 0
+    pictures = []
+
+    def layout_row():
+        """Centres the avatars + status text under the name."""
+        w = look["w"]
+        if w < 20:
+            return
+        y = cover_h - int(24 * sk)
+        text_w = int(c.tk.call("font", "measure", ("Segoe UI", 9, "bold"),
+                               c.itemcget(sub_id, "text")))
+        gap = int(6 * sk) if shown else 0
+        x = (w - (stack_w + gap + text_w)) / 2
+        c.delete("stack")
+        for i, k in enumerate(shown):
+            ax = x + i * step_x
+            colour = AVATAR_COLOURS[sum(map(ord, k)) % len(AVATAR_COLOURS)]
+            picture = cached_picture(ACCOUNTS / k / "avatar.png", av - 2)
+            c.create_oval(ax - 1.5, y - av / 2 - 1.5, ax + av + 1.5, y + av / 2 + 1.5,
+                          fill=mix(BG, CARD, 0.5), outline="", tags="stack")
+            c.create_oval(ax, y - av / 2, ax + av, y + av / 2, outline="", tags="stack",
+                          fill=mix(CARD, colour, 0.35) if picture else colour)
+            if picture:
+                c.create_image(ax + av / 2, y, image=picture, tags="stack")
+                pictures.append(picture)
+            else:
+                c.create_text(ax + av / 2, y, text=k[0].upper(), fill="white",
+                              font=("Segoe UI", 7, "bold"), tags="stack")
+        if extra:
+            ax = x + len(shown) * step_x
+            c.create_oval(ax, y - av / 2, ax + av, y + av / 2, fill=BORDER, outline="",
+                          tags="stack")
+            c.create_text(ax + av / 2, y, text=f"+{extra}", fill=TEXT,
+                          font=("Segoe UI", 7, "bold"), tags="stack")
+        c.coords(sub_id, x + stack_w + gap, y)
+        c.coords(sub_outline, x + stack_w + gap + 1, y + 1)
+        c.itemconfigure(sub_outline, text=c.itemcget(sub_id, "text"))
+        c.tag_raise("stack")
+        c.tag_raise(sub_outline)
+        c.tag_raise(sub_id)
+
+    subtitle = CanvasText(c, sub_id, layout_row)
+
+    def draw(_e=None):
+        w = c.winfo_width()
+        if w < 20:
+            return
+        look["w"] = w
+        c.delete("bg")
+        rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="", tags="bg")
+        cover = cover_picture(icon_file, w - 2, cover_h, rr, keep=True) if icon_file else None
+        if cover:
+            c.create_image(1 + (w - 2) // 2, 1, image=cover, anchor="n", tags="bg")
+            c.cover = cover
+        else:  # no game: a soft violet glow with the group sign
+            for y in range(1, cover_h, 2):
+                t = y / cover_h
+                inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2)) if y < rr else 0
+                c.create_line(1 + inset, y, w - 1 - inset, y, width=2, tags="bg",
+                              fill=mix(mix(CARD, VIOLET, 0.42), CARD, t ** 1.2))
+            c.create_text(w / 2, cover_h * 0.36, text="◈", fill=mix(CARD, VIOLET, 0.9),
+                          font=("Segoe UI Symbol", 34), tags="bg")
+        rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill="", tags=("bg", "outline"),
+                     outline=state["base"] if not state["hover"] or state["base"] != BORDER
+                     else BORDER_HOVER)
+        bs = int(26 * sk)
+        for i, (glyph, tag) in enumerate((("✕", "remove"), ("✎", "edit"))):
+            x2 = w - int(10 * sk) - i * (bs + int(6 * sk))
+            y1 = int(9 * sk)
+            c.create_oval(x2 - bs, y1, x2, y1 + bs, fill=look["chip"],
+                          outline=mix(look["chip"], "#ffffff", 0.25),
+                          tags=("bg", tag, tag + "_bg"))
+            c.create_text(x2 - bs / 2, y1 + bs / 2, text=glyph, fill="#ffffff",
+                          font=("Segoe UI Symbol", 9), tags=("bg", tag))
+        c.tag_lower("bg")
+        ty = cover_h - int(52 * sk)
+        for item, (dx, dy) in zip(title_outline, outline_offsets):
+            c.coords(item, w / 2 + dx * 0.75, ty + dy * 0.75)
+            c.tag_raise(item)
+        c.coords(title_id, w / 2, ty)
+        c.tag_raise(title_id)
+        layout_row()
+        c.coords(slot_id, w / 2, h - int(12 * sk))
+        width = w - int(28 * sk)
+        if abs(width - memory["width"]) > 2:
+            memory["width"] = width
+            memory["state"] = None  # rebuild the button at the new width
+            show_states()
+
+    c.bind("<Configure>", draw)
+    c.pictures = pictures
+    for tag, colour, action in (("remove", RED, lambda: remove_group(name)),
+                                ("edit", ACCENT, lambda: edit_group(name))):
+        c.tag_bind(tag, "<Enter>", lambda e, t=tag, col=colour: (
+            [fade_colour(c, i, col) for i in c.find_withtag(t + "_bg")],
+            c.configure(cursor="hand2")))
+        c.tag_bind(tag, "<Leave>", lambda e, t=tag: (
+            [fade_colour(c, i, look["chip"]) for i in c.find_withtag(t + "_bg")],
+            c.configure(cursor="")))
+        c.tag_bind(tag, "<Button-1>", lambda e, a=action: a())
+
+    def hover_check(_e=None):
+        w = c.winfo_containing(*c.winfo_pointerxy())
+        on = False
+        while w:
+            if w is c:
+                on = True
+                break
+            w = w.master
+        if on != state["hover"]:
+            state["hover"] = on
+            for item in c.find_withtag("outline"):
+                fade_colour(c, item, BORDER_HOVER if on and state["base"] == BORDER
+                            else state["base"], "outline")
+
+    def set_outline(colour):
+        state["base"] = colour
+        for item in c.find_withtag("outline"):
+            c.itemconfigure(item, outline=BORDER_HOVER if state["hover"] and colour == BORDER
+                            else colour)
+
+    c.set_outline = set_outline
+    for w in (c, slot):
+        w.bind("<Enter>", lambda e: c.after_idle(hover_check), add="+")
+        w.bind("<Leave>", lambda e: c.after_idle(hover_check), add="+")
+    group_states[name] = (c, subtitle, description, slot, memory)
+    return c
+
+
+def new_group_tile(parent, sk):
+    """Dashed "New group" tile."""
+    return add_tile(parent, sk, "New group", lambda: edit_group())
+
+
+def tile_grid(sk):
+    tiles = tk.Frame(account_list, bg=BG)
+    tiles.pack(fill="x", pady=(0, 5))
+    tiles.grid_columnconfigure(0, weight=1, uniform="tile")
+    tiles.grid_columnconfigure(1, weight=1, uniform="tile")
+    return tiles
+
+
+def set_clicker_enabled(v):
+    settings["clicker_enabled"] = v
+    save_settings(settings)
+    if not v:
+        toggle_clicker(False)
+    refresh()
+
+
+# Add-ons: extra tools that can be turned on. A new add-on is one more entry here:
+# its setting (on/off), how it looks, and the panel shown while it is on.
+ADDONS = [
+    {"setting": "clicker_enabled", "glyph": "➤", "colour": "VIOLET",
+     "title": "Auto clicker",
+     "text": "Clicks for you, only over Roblox windows. F6 starts and stops it.",
+     "note": "Use at your own risk: many games do not allow auto clickers.",
+     "toggle": lambda v: set_clicker_enabled(v),
+     "panel": lambda sk: clicker_card(sk)},
+]
+
+
+def addon_card(sk, addon):
+    colour = globals().get(addon["colour"], ACCENT)
+    enabled = bool(settings.get(addon["setting"]))
+    c, inner, hook_hover = card(account_list, height_px=86)
+    c.pack(fill="x", pady=5)
+    d = int(44 * sk)
+    icon = tk.Canvas(inner, width=d, height=d, bg=CARD, highlightthickness=0)
+    rounded_rect(icon, 1, 1, d - 1, d - 1, int(d * 0.34),
+                 fill=mix(CARD, colour, 0.35 if enabled else 0.18), outline="")
+    icon.create_text(d // 2, d // 2, text=addon["glyph"], fill=colour,
+                     font=("Segoe UI Symbol", 16))
+    icon.pack(side="left")
+    toggle_switch(inner, enabled, addon["toggle"]).pack(side="right", padx=(10, 0))
+    txt = tk.Frame(inner, bg=CARD)
+    txt.pack(side="left", padx=12, fill="x", expand=True)
+    top = tk.Frame(txt, bg=CARD)
+    top.pack(anchor="w")
+    tk.Label(top, text=addon["title"], bg=CARD, fg=TEXT,
+             font=("Segoe UI", 11, "bold")).pack(side="left")
+    tk.Label(top, text="ON" if enabled else "OFF", bg=CARD,
+             fg=GREEN if enabled else FAINT, font=("Segoe UI", 8, "bold")).pack(
+        side="left", padx=(8, 0))
+    tk.Label(txt, text=addon["text"], bg=CARD, fg=MUTED, font=("Segoe UI", 9),
+             justify="left", wraplength=int(260 * sk)).pack(anchor="w")
+    if addon.get("note"):
+        tk.Label(txt, text=addon["note"], bg=CARD, fg=FAINT, font=("Segoe UI", 8),
+                 justify="left", wraplength=int(260 * sk)).pack(anchor="w")
+    hook_hover(inner)
+
+
+def addons_view(sk):
+    tk.Label(account_list, text="Extra tools for Multi Roblox. Turn on the ones you want.",
+             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=2, pady=(0, 4))
+    for addon in ADDONS:
+        addon_card(sk, addon)
+        if settings.get(addon["setting"]) and addon.get("panel"):
+            addon["panel"](sk)
+    soon = tk.Canvas(account_list, height=int(56 * sk), bg=BG, highlightthickness=0)
+    soon.pack(fill="x", pady=(10, 5))
+
+    def draw_soon(_e=None):
+        w = soon.winfo_width()
+        if w < 20:
+            return
+        soon.delete("all")
+        hh = int(56 * sk)
+        rounded_rect(soon, 2, 2, w - 2, hh - 2, int(15 * sk), fill=BG, outline=BORDER_HOVER,
+                     dash=(4, 4))
+        soon.create_text(w / 2, hh / 2, text="✦  More add-ons are coming", fill=FAINT,
+                         font=("Segoe UI", 9, "bold"))
+
+    soon.bind("<Configure>", draw_soon)
+
+
+def refresh(to_top=False):
+    global account_list
     for widget in account_list.winfo_children():
         widget.destroy()
     states.clear()
@@ -1964,6 +3480,7 @@ def refresh():
     counter.set(f"{len(accounts)}" if accounts else "")
     sk = root.winfo_fpixels("1i") / 96
     if not accounts:
+        tabs_holder.pack_forget()
         empty = tk.Frame(account_list, bg=BG)
         empty.pack(pady=int(50 * sk))
         d = int(72 * sk)
@@ -1978,27 +3495,219 @@ def refresh():
                  fg=MUTED, font=("Segoe UI", 10)).pack(pady=(0, 14))
         button(empty, "+ Add account", ACCENT, add_account, width_px=140, height_px=40).pack()
         return
-    if settings["clicker_enabled"]:
-        clicker_card(sk)
-    group_cards(sk)
-    section_header("ACCOUNTS", "+ Add", add_account, glyph="☺", colour=ACCENT, count=len(accounts))
-    # accounts as square tiles, two per row
-    tiles = tk.Frame(account_list, bg=BG)
-    tiles.pack(fill="x", pady=(5, 5))
-    tiles.grid_columnconfigure(0, weight=1, uniform="tile")
-    tiles.grid_columnconfigure(1, weight=1, uniform="tile")
-    account_grid[0] = tiles
+    on = sum(bool(settings.get(a["setting"])) for a in ADDONS)
+    tabs = [("accounts", f"☺  Accounts  {len(accounts)}"),
+            ("groups", f"◈  Groups  {len(settings['groups'])}"),
+            ("addons", "✦  Add-ons" + (f"  {on}" if on else ""))]
+    current = settings.get("tab", "accounts")
+    if current == "clicker":  # the tab from earlier 1.0.6 builds
+        current = "addons"
+    if current not in [k for k, _ in tabs]:
+        current = "accounts"
+    tab_bar(sk, tabs, current)
     gap = int(5 * sk)
-    for index, name in enumerate(accounts, 1):
-        c = account_tile(tiles, name, index, sk)
-        col = (index - 1) % 2
-        c.grid(row=(index - 1) // 2, column=col, sticky="ew",
-               padx=(0, gap) if col == 0 else (gap, 0), pady=gap)
-        account_cards.append((name, c))
-    if len(accounts) % 2:
-        add_tile(tiles, sk).grid(row=len(accounts) // 2, column=1, sticky="nsew",
-                                 padx=(gap, 0), pady=gap)
+    real_list = account_list
+    tab_frames.clear()
+    try:
+        for key, _ in tabs:
+            frame = tk.Frame(real_list, bg=BG)
+            tab_frames[key] = frame
+            account_list = frame  # the builders below add to account_list
+            if key == "addons":
+                addons_view(sk)
+            elif key == "groups":
+                names = sorted(settings["groups"], key=str.lower)
+                if not names:
+                    tk.Label(frame, text="Group accounts to launch them one after another.",
+                             bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=2,
+                                                                         pady=(2, 6))
+                tiles = tile_grid(sk)
+                for i, name in enumerate(names):
+                    col = i % 2
+                    group_tile(tiles, name, settings["groups"][name], sk).grid(
+                        row=i // 2, column=col, sticky="ew",
+                        padx=(0, gap) if col == 0 else (gap, 0), pady=gap)
+                col = len(names) % 2
+                new_group_tile(tiles, sk).grid(row=len(names) // 2, column=col, sticky="nsew",
+                                               padx=(0, gap) if col == 0 else (gap, 0), pady=gap)
+            else:  # accounts as square tiles, two per row
+                tiles = tile_grid(sk)
+                account_grid[0] = tiles
+                for index, name in enumerate(accounts, 1):
+                    c = account_tile(tiles, name, index, sk)
+                    col = (index - 1) % 2
+                    c.grid(row=(index - 1) // 2, column=col, sticky="ew",
+                           padx=(0, gap) if col == 0 else (gap, 0), pady=gap)
+                    account_cards.append((name, c))
+                if len(accounts) % 2:
+                    add_tile(tiles, sk).grid(row=len(accounts) // 2, column=1, sticky="nsew",
+                                             padx=(gap, 0), pady=gap)
+    finally:
+        account_list = real_list
+    transition[0] += 1  # a running tab change is cancelled by the rebuild
+    if curtain[0] is not None:
+        try:
+            curtain[0].destroy()
+        except tk.TclError:
+            pass
+        curtain[0] = None
+    shown_tab[0] = current
+    tab_frames[current].pack(fill="x")
+    settle_list(to_top)
     refresh_states_now()
+
+
+tab_frames = {}
+shown_tab = [None]
+TAB_ANIMATION_MS = 300
+
+
+def ease_in_out(t):
+    t = min(1.0, max(0.0, t))
+    return 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+
+
+precise_timer = {"users": 0}
+
+
+def precise_timer_on(on):
+    """Windows normally wakes timers only every ~15.6 ms (about 64 uneven frames a second).
+    During an animation the 1 ms timer is switched on, so frames come evenly, as fast as the
+    monitor can show them; it is switched off again right after (saves battery)."""
+    try:
+        winmm = ctypes.windll.winmm
+        if on:
+            if precise_timer["users"] == 0:
+                winmm.timeBeginPeriod(1)
+            precise_timer["users"] += 1
+        elif precise_timer["users"] > 0:
+            precise_timer["users"] -= 1
+            if precise_timer["users"] == 0:
+                winmm.timeEndPeriod(1)
+    except Exception:
+        pass
+
+
+def animate(duration_ms, step, done=None):
+    """Time-based animation: step(progress 0..1) every frame; never slows down if a frame
+    is late, it just catches up."""
+    start = time.perf_counter()
+    precise_timer_on(True)
+    finished = [False]
+
+    def finish():
+        if not finished[0]:
+            finished[0] = True
+            precise_timer_on(False)
+
+    def frame():
+        t = (time.perf_counter() - start) * 1000 / duration_ms
+        try:
+            step(ease_in_out(t))
+        except Exception:
+            finish()
+            raise  # written to lag.log
+        if t < 1:
+            root.after(4, frame)
+        else:
+            finish()
+            if done:
+                done()
+
+    frame()
+
+
+def show_tab(key, direction=1):
+    """Shows an already built tab with a cross-fade: a borderless window in the background
+    colour over the list fades in (the old tab dims away), the tab is swapped under it, and
+    it fades out again (the new tab appears). Windows draws the fading with the graphics
+    card, and the tiles never move, so nothing tears."""
+    if key not in tab_frames:
+        refresh(to_top=True)
+        return
+    old_key = shown_tab[0] if shown_tab[0] in tab_frames else None
+    new = tab_frames[key]
+    shown_tab[0] = key
+    transition[0] += 1
+    mine = transition[0]
+
+    def swap():
+        for frame in tab_frames.values():
+            if frame is not new:
+                frame.pack_forget()
+        if new.winfo_manager() != "pack":
+            new.pack(fill="x")
+        settle_list(True)
+
+    if old_key is None or old_key == key or not list_canvas.winfo_ismapped():
+        swap()
+        return
+    veil = curtain[0]
+    if veil is None or not veil.winfo_exists():
+        veil = tk.Toplevel(root, bg=BG)
+        veil.withdraw()  # hidden until it is transparent and in place (no flash)
+        veil.overrideredirect(True)
+        try:
+            veil.attributes("-alpha", 0.0)
+        except tk.TclError:  # no transparency: just swap
+            veil.destroy()
+            swap()
+            return
+        veil.bind("<Button-1>", lambda e: None)
+        curtain[0] = veil
+    try:
+        start_alpha = float(veil.attributes("-alpha"))
+    except (tk.TclError, ValueError):
+        start_alpha = 0.0
+    veil.geometry(f"{list_canvas.winfo_width()}x{list_canvas.winfo_height()}"
+                  f"+{list_canvas.winfo_rootx()}+{list_canvas.winfo_rooty()}")
+    veil.deiconify()
+    veil.lift(root)
+    state = {"swapped": False}
+    # if a fade is already halfway, carry on from its current darkness
+    first_half = max(0.0, min(0.5, start_alpha * 0.5))
+
+    def step(k):
+        if transition[0] != mine or not veil.winfo_exists():
+            return
+        k = first_half + (1 - first_half) * k
+        if k < 0.5:
+            alpha = k / 0.5  # old tab fades away
+        else:
+            if not state["swapped"]:
+                state["swapped"] = True
+                swap()
+            alpha = 1 - (k - 0.5) / 0.5  # new tab appears
+        veil.attributes("-alpha", max(0.0, min(1.0, alpha)))
+        veil.geometry(f"+{list_canvas.winfo_rootx()}+{list_canvas.winfo_rooty()}")
+
+    def done():
+        if transition[0] != mine:
+            return
+        if not state["swapped"]:
+            swap()
+        try:
+            veil.attributes("-alpha", 0.0)
+            veil.withdraw()
+        except tk.TclError:
+            pass
+
+    animate(TAB_ANIMATION_MS, step, done)
+
+
+curtain = [None]
+transition = [0]
+
+
+def settle_list(to_top=False):
+    """After rebuilding: work out sizes now and repaint, so nothing is left half drawn."""
+    try:
+        account_list.update_idletasks()
+        list_canvas.configure(scrollregion=list_canvas.bbox("all"))
+        if to_top or account_list.winfo_reqheight() <= list_canvas.winfo_height():
+            list_canvas.yview_moveto(0)
+    except tk.TclError:
+        pass
 
 
 def refresh_states_now():
@@ -2095,8 +3804,10 @@ def monitor():
         try:
             found = list_games()
             command_lines = games.setdefault("cmd", {})
+            tries = games.setdefault("cmd_tries", {})
             for pid, _ in found:
-                if pid not in command_lines:
+                if not command_lines.get(pid) and tries.get(pid, 0) < 5:
+                    tries[pid] = tries.get(pid, 0) + 1
                     try:
                         command_lines[pid] = command_line(pid)
                     except Exception:
@@ -2104,6 +3815,7 @@ def monitor():
             for pid in list(command_lines):
                 if pid not in {p for p, _ in found}:
                     del command_lines[pid]
+                    tries.pop(pid, None)
             games["list"] = found
             if settings.get("window_names", True):
                 name_windows()
@@ -2231,14 +3943,19 @@ def start_update():
         import webbrowser
         webbrowser.open(update_info.get("page") or f"https://github.com/{REPO}/releases")
         return
-    notes = update_info.get("notes", "")[:500]
-    if not messagebox.askyesno(
-            "Update Multi Roblox",
-            f"Update to version {update_info['version']}?\n\n"
-            + (f"What's new:\n{notes}\n\n" if notes else "")
-            + "Multi Roblox will close, update and start again.\n"
-              "Running games keep running."):
+    ask_update()
+
+
+def close_pages():
+    """Back to the main screen (so the download card is visible)."""
+    for page in list(open_pages):
+        page.destroy()
+
+
+def begin_update():
+    if update_info.get("state") != "new":
         return
+    close_pages()
     if settings.get("skip_version"):
         settings["skip_version"] = ""
         save_settings(settings)
@@ -2250,21 +3967,24 @@ def start_update():
 def handle_updates():
     """Main thread: reacts to the background check / download."""
     state_name = update_info.get("state")
-    if state_name == "new" and not update_info.get("shown"):
+    if state_name == "new" and (not update_info.get("shown") or update_info.get("manual")):
         update_info["shown"] = True
         show_update_bar()
+        if update_info.pop("manual", False):  # asked from Settings, which covers the card
+            if EXE:
+                ask_update()
+            else:
+                notice(f"Version {update_info['version']} is here",
+                       "Go back to the main screen and press Update.")
     elif state_name in ("none", "error") and update_info.pop("manual", False):
         if state_name == "none":
-            messagebox.showinfo("Multi Roblox", f"You have the newest version ({VERSION}).")
+            notice("You are up to date", f"{VERSION} is the newest version.")
         else:
-            messagebox.showwarning("Multi Roblox", "Could not check for updates:\n"
-                                   + update_info.get("error", ""))
+            notice("Could not check for updates", update_info.get("error", ""))
     elif state_name == "downloading":
-        update_text.set(("Downloading version " + update_info["version"] if update_info.get("rollback")
-                         else "Downloading update") + f"...  {update_info.get('progress', 0)}%")
+        pass  # the card draws the progress by itself
     elif state_name == "ready":
         update_info["state"] = "installing"
-        update_text.set("Installing...")
         # The installer must not see this app running: close account windows, start the
         # installer 2 s later from a separate command, then quit right away.
         for process in list(processes.values()):
@@ -2281,7 +4001,7 @@ def handle_updates():
             subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW,
                              env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
         except OSError as err:
-            messagebox.showerror("Multi Roblox", f"Could not start the installer:\n{err}")
+            notice("Could not start the installer", str(err))
             return
         root.after(150, lambda: (root.destroy(), os._exit(0)))
     elif state_name == "download_failed":
@@ -2291,31 +4011,139 @@ def handle_updates():
         else:
             update_info["state"] = "new"
             show_update_bar()
-        messagebox.showerror("Multi Roblox", "Update failed:\n" + update_info.get("error", ""))
+        notice("The update did not work", update_info.get("error", ""))
     root.after(400, handle_updates)
 
 
+update_view = {"shown": 0.0}  # progress as drawn (glides towards the real one)
+
+
 def show_update_bar():
+    """Card above the Join field: a new version is available / downloading / installing."""
     for w in update_bar.winfo_children():
         w.destroy()
-    if update_info.get("state") == "downloading":
-        tk.Label(update_bar, textvariable=update_text, bg=ACCENT, fg="white",
-                 font=("Segoe UI", 10, "bold")).pack(side="left", padx=14, pady=10)
-    else:
-        tk.Label(update_bar, text=f"⬆  Update {update_info.get('version', '')} is available",
-                 bg=ACCENT, fg="white", font=("Segoe UI", 10, "bold")).pack(
-            side="left", padx=14, pady=10)
-        later = tk.Label(update_bar, text="Later", bg=ACCENT, fg=ON_ACCENT, cursor="hand2",
-                           font=("Segoe UI", 9, "bold"))
-        later.pack(side="right", padx=(4, 12))
-        later.bind("<Button-1>", lambda e: update_bar.pack_forget())
-        button(update_bar, "Update", "#ffffff", start_update, width_px=84, height_px=30,
-                 hover=WHITE_HOVER).pack(side="right", padx=4)
-        for el in update_bar.winfo_children()[-1].find_all():
-            if update_bar.winfo_children()[-1].type(el) == "text":
-                update_bar.winfo_children()[-1].itemconfigure(el, fill=ON_WHITE)
+    sk = root.winfo_fpixels("1i") / 96
+    h = int(66 * sk)
+    c = tk.Canvas(update_bar, height=h, bg=BG, highlightthickness=0)
+    c.pack(fill="x")
+    fill = mix(CARD, ACCENT, 0.14)
+    busy = update_info.get("state") in ("downloading", "ready", "installing")
+    version = update_info.get("version", "")
+    left = int(64 * sk)
+    if not busy:
+        holder = tk.Frame(c, bg=fill)
+        button(holder, "Update", ACCENT, start_update, width_px=88, height_px=34).pack()
+        holder_id = c.create_window(0, 0, window=holder, anchor="e")
+    update_view["shown"] = 0.0
+
+    def draw(_e=None):
+        w = c.winfo_width()
+        if w < 50:
+            return
+        c.delete("card")
+        rounded_rect(c, 1, 1, w - 1, h - 1, int(15 * sk), fill=fill,
+                     outline=mix(BORDER, ACCENT, 0.65), tags="card")
+        d = int(36 * sk)
+        x, cy = int(14 * sk), h / 2
+        c.create_oval(x, cy - d / 2, x + d, cy + d / 2, fill=ACCENT, outline="", tags="card")
+        # arrow drawn as a shape, so it looks the same on every PC (down = downloading)
+        k = d * 0.2 * (1 if busy else -1)
+        ax = x + d / 2
+        c.create_line(ax, cy - k * 1.25, ax, cy + k * 1.25, fill="white",
+                      width=max(2, int(2.4 * sk)), capstyle="round", tags="card")
+        c.create_line(ax - abs(k), cy + k * 0.25, ax, cy + k * 1.25, ax + abs(k), cy + k * 0.25,
+                      fill="white", width=max(2, int(2.4 * sk)), capstyle="round",
+                      joinstyle="round", tags="card")
+        if busy:
+            c.create_text(left, int(22 * sk), anchor="w", fill=TEXT, tags=("card", "title"),
+                          font=("Segoe UI", 10, "bold"))
+            c.create_text(w - int(16 * sk), int(22 * sk), anchor="e", fill=TEXT_2,
+                          tags=("card", "percent"), font=("Segoe UI", 10, "bold"))
+            y = int(45 * sk)
+            c.create_line(left + 3, y, w - int(19 * sk), y, fill=mix(fill, BORDER, 0.9),
+                          width=int(6 * sk), capstyle="round", tags="card")
+            c.create_line(left + 3, y, left + 4, y, fill=ACCENT, width=int(6 * sk),
+                          capstyle="round", tags=("card", "bar"))
+        else:
+            c.create_text(left, int(23 * sk), anchor="w", text=f"Version {version} is here",
+                          fill=TEXT, font=("Segoe UI", 11, "bold"), tags="card")
+            c.create_text(left, int(43 * sk), anchor="w", text="See what's new", tags=(
+                "card", "news"), fill=lighten(ACCENT, 50), font=("Segoe UI", 9))
+            c.create_text(w - int(18 * sk), cy, text="✕", fill=MUTED,
+                          font=("Segoe UI Symbol", 10), tags=("card", "later"))
+            c.coords(holder_id, w - int(36 * sk), cy)
+
+    def glide():
+        """Moves the progress bar smoothly between the steps of the download."""
+        if not c.winfo_exists():
+            return
+        state_name = update_info.get("state")
+        goal = 100 if state_name in ("ready", "installing") else update_info.get("progress", 0)
+        update_view["shown"] += (goal - update_view["shown"]) * 0.15
+        now = update_view["shown"]
+        w = c.winfo_width()
+        x1, x2, y = left + 3, w - int(19 * sk), int(45 * sk)
+        c.coords("bar", x1, y, x1 + max(1, (x2 - x1) * now / 100), y)
+        c.itemconfigure("title", text="Installing, the app will restart" if goal == 100
+                        else f"Downloading version {version}")
+        c.itemconfigure("percent", text="" if goal == 100 else f"{round(now)}%")
+        root.after(30, glide)
+
+    c.bind("<Configure>", draw)
+    for tag, action, over, normal in (
+            ("news", show_changelog, TEXT, lighten(ACCENT, 50)),
+            ("later", update_bar.pack_forget, TEXT, MUTED)):
+        c.tag_bind(tag, "<Enter>", lambda e, t=tag, col=over: (
+            c.itemconfigure(t, fill=col), c.configure(cursor="hand2")))
+        c.tag_bind(tag, "<Leave>", lambda e, t=tag, col=normal: (
+            c.itemconfigure(t, fill=col), c.configure(cursor="")))
+        c.tag_bind(tag, "<Button-1>", lambda e, f=action: f())
+    if busy:
+        glide()
     if not update_bar.winfo_ismapped():
         update_bar.pack(fill="x", padx=22, pady=(14, 0), before=middle)
+
+
+def ask_update():
+    """Card asking to install the update, with the list of changes."""
+    sk = root.winfo_fpixels("1i") / 96
+    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(22 * sk))
+    d.title("Update")
+    tk.Label(d, text=f"Update to {update_info['version']}?", bg=BG, fg=TEXT,
+             font=("Segoe UI", 16, "bold")).pack(anchor="w")
+    tk.Label(d, text=f"You have {VERSION} now.", bg=BG, fg=MUTED,
+             font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
+    lines = [l.strip().lstrip("-*• ").strip() for l in update_info.get("notes", "").splitlines()]
+    lines = [l for l in lines if l and "sha256" not in l.lower() and not l.startswith("#")]
+    if lines:
+        c, box = panel(d, 380, padx=16, pady=12)
+        c.pack(fill="x")
+        for line in lines[:6]:
+            row_frame = tk.Frame(box, bg=CARD)
+            row_frame.pack(fill="x", pady=2)
+            tk.Label(row_frame, text="•", bg=CARD, fg=VIOLET,
+                     font=("Segoe UI", 10, "bold")).pack(side="left", anchor="n")
+            tk.Label(row_frame, text=line if len(line) <= 110 else line[:109] + "…", bg=CARD,
+                     fg=TEXT_2, font=("Segoe UI", 9), justify="left", anchor="w",
+                     wraplength=int(320 * sk)).pack(side="left", padx=(6, 0))
+        if len(lines) > 6:
+            tk.Label(box, text=f"and {len(lines) - 6} more", bg=CARD, fg=FAINT,
+                     font=("Segoe UI", 9)).pack(anchor="w", padx=(int(14 * sk), 0), pady=(2, 0))
+    tk.Label(d, text="Multi Roblox closes, updates and opens again.\n"
+                     "Running games keep running.", bg=BG, fg=MUTED, justify="left",
+             font=("Segoe UI", 9)).pack(anchor="w", pady=(12, 16))
+    row_frame = tk.Frame(d, bg=BG)
+    row_frame.pack(fill="x")
+
+    def go(_e=None):
+        d.destroy()
+        begin_update()
+
+    button(row_frame, "Update now", ACCENT, go, width_px=112, height_px=38).pack(side="right")
+    button(row_frame, "Not now", BORDER, d.destroy, width_px=92, height_px=38).pack(
+        side="right", padx=8)
+    d.bind("<Return>", go)
+    d.bind("<Escape>", lambda e: d.destroy())
 
 
 # ---------- Going back to an older version (just in case a new one has a problem)
@@ -2357,7 +4185,7 @@ def fetch_old_versions():
 
 def open_rollback(parent=None):
     if not REPO:
-        messagebox.showinfo("Multi Roblox", "Updates are not set up yet.", parent=parent)
+        notice("Updates are not set up yet")
         return
     if update_info.get("state") in ("downloading", "ready", "installing"):
         return
@@ -2365,7 +4193,7 @@ def open_rollback(parent=None):
     rollback_list["state"] = "loading"
     threading.Thread(target=fetch_old_versions, daemon=True).start()
     sk = root.winfo_fpixels("1i") / 96
-    d = tk.Toplevel(parent or root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
+    d = Window(parent or root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
     d.title("Previous version")
     d.transient(parent or root)
     d.resizable(False, False)
@@ -2390,20 +4218,20 @@ def open_rollback(parent=None):
             webbrowser.open(f"https://github.com/{REPO}/releases/tag/v{item['version']}")
             d.destroy()
             return
-        if not messagebox.askyesno(
-                "Previous version",
-                f"Install version {item['version']} instead of {VERSION}?\n\n"
-                "Multi Roblox will close, install it and start again.\n"
-                "Running games keep running.", parent=d):
-            return
-        newest = update_info.get("version") if update_info.get("state") == "new" else VERSION
-        settings["skip_version"] = max(newest, VERSION, key=version_tuple)
-        save_settings(settings)
-        d.destroy()
-        update_info.clear()
-        update_info.update(state="downloading", progress=0, rollback=True, **item)
-        show_update_bar()
-        threading.Thread(target=download_and_install, daemon=True).start()
+
+        def install():
+            newest = update_info.get("version") if update_info.get("state") == "new" else VERSION
+            settings["skip_version"] = max(newest, VERSION, key=version_tuple)
+            save_settings(settings)
+            close_pages()
+            update_info.clear()
+            update_info.update(state="downloading", progress=0, rollback=True, **item)
+            show_update_bar()
+            threading.Thread(target=download_and_install, daemon=True).start()
+
+        confirm(f"Install {item['version']} instead of {VERSION}?",
+                "Multi Roblox closes, installs it and opens again. Running games keep running.",
+                "Install", install, colour=ACCENT)
 
     def show():
         if not d.winfo_exists():
@@ -2474,7 +4302,7 @@ def show_changelog():
         changelog_window[0].lift()
         return
     sk = root.winfo_fpixels("1i") / 96
-    o = changelog_window[0] = tk.Toplevel(root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
+    o = changelog_window[0] = Window(root, bg=BG, padx=int(22 * sk), pady=int(18 * sk))
     o.title("What's new")
     o.transient(root)
     # centred over the app window (and kept on the screen)
@@ -2496,43 +4324,58 @@ def show_changelog():
     button(bottom_row, "Close", ACCENT, o.destroy, width_px=96, height_px=36).pack(side="right")
     area = tk.Canvas(o, bg=BG, highlightthickness=0)
     area.pack(fill="both", expand=True)
-    content = tk.Frame(area, bg=BG)
-    window_id = area.create_window(0, 0, window=content, anchor="nw")
-    content.bind("<Configure>", lambda e: area.configure(scrollregion=area.bbox("all")))
-    area.bind("<Configure>", lambda e: area.itemconfigure(window_id, width=e.width))
+    view = {"shown": None, "width": 0}
     o.bind("<MouseWheel>", lambda e: area.yview_scroll(-e.delta // 120, "units"))
     o.bind("<Escape>", lambda e: o.destroy())
 
-    def build():
-        for w in content.winfo_children():
-            w.destroy()
+    def build(_e=None):
+        """Draws the whole list on one canvas (no separate widgets per line), so it appears,
+        updates and scrolls in one piece."""
+        w = area.winfo_width()
+        if w < 50:
+            return
         all_items = {k: list(v) for k, v in CHANGELOG.items()}
         for k, v in github_changelog.items():
             if k[0].isdigit():
                 lines_list = all_items.setdefault(k, [])
                 lines_list[:0] = [l for l in v if l not in lines_list]
+        if view["shown"] == all_items and view["width"] == w:
+            return  # nothing new: keep what is on the screen
+        top = area.canvasy(0)
+        view.update(shown=all_items, width=w)
+        area.delete("all")
+        pad_x, pad_y = int(16 * sk), int(14 * sk)
+        y = int(5 * sk)
         for version_str in sorted(all_items, key=version_tuple, reverse=True):
-            c, p = panel(content, 380, padx=16, pady=12)
-            c.pack(fill="x", pady=5)
-            top_row = tk.Frame(p, bg=CARD)
-            top_row.pack(fill="x", pady=(0, 6))
-            tk.Label(top_row, text=f"Version {version_str}", bg=CARD, fg=TEXT,
-                     font=("Segoe UI", 12, "bold")).pack(side="left")
-            if version_str == VERSION:
-                tk.Label(top_row, text=" CURRENT ", bg=GREEN, fg="white",
-                         font=("Segoe UI", 7, "bold")).pack(side="left", padx=8)
-            elif version_tuple(version_str) > version_tuple(VERSION):
-                tk.Label(top_row, text=" NEW ", bg=ACCENT, fg="white",
-                         font=("Segoe UI", 7, "bold")).pack(side="left", padx=8)
+            card_top = y
+            y += pad_y
+            head = area.create_text(pad_x, y, text=f"Version {version_str}", anchor="nw",
+                                    fill=TEXT, font=("Segoe UI", 12, "bold"))
+            _, hy1, hx2, hy2 = area.bbox(head)
+            label = ("CURRENT", GREEN) if version_str == VERSION else (
+                ("NEW", ACCENT) if version_tuple(version_str) > version_tuple(VERSION) else None)
+            if label:
+                chip = area.create_text(hx2 + int(16 * sk), (hy1 + hy2) / 2, text=label[0],
+                                        anchor="w", fill="white", font=("Segoe UI", 7, "bold"))
+                x1, y1, x2, y2 = area.bbox(chip)
+                area.create_rectangle(x1 - 5, y1 - 2, x2 + 5, y2 + 2, fill=label[1], outline="")
+                area.tag_raise(chip)
+            y = hy2 + int(8 * sk)
             for line in all_items[version_str]:
-                row_frame = tk.Frame(p, bg=CARD)
-                row_frame.pack(fill="x", pady=1)
-                tk.Label(row_frame, text="•", bg=CARD, fg=VIOLET,
-                         font=("Segoe UI", 10, "bold")).pack(side="left", anchor="n")
-                tk.Label(row_frame, text=line, bg=CARD, fg=TEXT_2, font=("Segoe UI", 9),
-                         justify="left", anchor="w", wraplength=int(310 * sk)).pack(
-                    side="left", fill="x", padx=(6, 0))
+                area.create_text(pad_x, y, text="•", anchor="nw", fill=VIOLET,
+                                 font=("Segoe UI", 10, "bold"))
+                item = area.create_text(pad_x + int(17 * sk), y, text=line, anchor="nw",
+                                        fill=TEXT_2, font=("Segoe UI", 9), justify="left",
+                                        width=min(int(310 * sk), w - 2 * pad_x - int(17 * sk)))
+                y = area.bbox(item)[3] + int(6 * sk)
+            y += pad_y - int(6 * sk)
+            area.tag_lower(rounded_rect(area, 1, card_top, w - 1, y, int(18 * sk), fill=CARD,
+                                        outline=BORDER))
+            y += int(10 * sk)
+        area.configure(scrollregion=(0, 0, w, y))
+        area.yview_moveto(max(0.0, top) / max(1, y))  # stay where the reader was
 
+    area.bind("<Configure>", build)
     build()
     dark_title_bar(o)
     if REPO:
@@ -2888,7 +4731,7 @@ def clicker_loop():
 
 def clicker_settings():
     sk = root.winfo_fpixels("1i") / 96
-    d = tk.Toplevel(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    d = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
     d.title("Auto clicker speed")
     d.resizable(False, False)
     d.transient(root)
@@ -2972,7 +4815,7 @@ def restart_app():
                          creationflags=subprocess.CREATE_NO_WINDOW,
                          env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
     except OSError as err:
-        messagebox.showerror("Multi Roblox", f"Could not restart:\n{err}")
+        notice("Could not restart", str(err))
         return
     quit_app()
 
@@ -3008,7 +4851,7 @@ def ask_about_games(running_games):
     """Dark dialog: close the games too?"""
     sk = root.winfo_fpixels("1i") / 96
     n = len(running_games)
-    d = tk.Toplevel(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
+    d = Window(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
     d.title("Close Multi Roblox")
     d.resizable(False, False)
     d.transient(root)
@@ -3063,12 +4906,6 @@ def close_games_and_quit(running_games):
     toggle_clicker(False)
     start_overlay(title_text="Closing games...",
                    subtitle_text=f"{n} Roblox game{'s' if n != 1 else ''}", seconds_total=8)
-    try:
-        u32 = ctypes.windll.user32
-        for hwnd in game_windows(pids):  # ask each game to close normally first
-            u32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-    except Exception:
-        pass
     errors = []
 
     def force_close():
@@ -3100,22 +4937,17 @@ def close_games_and_quit(running_games):
             pass
         if overlay:
             overlay.destroy()
-        messagebox.showerror("Multi Roblox",
-                             f"{len(remaining)} game(s) could not be closed.\n\n"
-                             + ("\n".join(errors)[:400] or "Windows did not allow it.")
-                             + "\n\nClose them yourself, then close Multi Roblox again.")
+        notice(f"{len(remaining)} game{'s' if len(remaining) != 1 else ''} could not be closed",
+               ("\n".join(errors)[:400] or "Windows did not allow it.")
+               + "\n\nClose them yourself, then close Multi Roblox again.")
 
-    root.after(2000, force_close)
+    root.after(300, force_close)
 
 
 def refresh_info():
-    running = games["list"]
-    txt = "Multi-instance active"
-    if running:
-        txt = (f"{len(running)} game{'s' if len(running) != 1 else ''} running"
-                 f"  ·  {sum(b for _, b in running) / 2 ** 30:.1f} GB RAM")
-    banner.itemconfigure(info_id, text=txt)
-    banner.itemconfigure(info_dot, fill=GREEN if running else MUTED)
+    helpers = {p for p in foreign if p not in in_game} - set(foreign_with_window)
+    running = [g for g in games["list"] if g[0] not in helpers]
+    draw_header_info(len(running), sum(b for _, b in running) / 2 ** 30)
     root.after(2000, refresh_info)
 
 
@@ -3152,7 +4984,7 @@ def set_autostart(enable):
                     pass
         return True
     except OSError as err:
-        messagebox.showerror("Multi Roblox", f"Could not change autostart:\n{err}")
+        notice("Could not change Start with Windows", str(err))
         return False
 
 
@@ -3162,21 +4994,30 @@ def toggle_switch(parent, enabled, on_change):
     w, h = int(44 * sk), int(24 * sk)
     c = tk.Canvas(parent, width=w, height=h, bg=parent["bg"], highlightthickness=0,
                   cursor="hand2")
-    state_name = {"on": bool(enabled)}
+    state_name = {"on": bool(enabled), "pos": 1.0 if enabled else 0.0}
 
     def draw():
         c.delete("all")
-        rounded_rect(c, 1, 1, w - 1, h - 1, h // 2 - 1,
-                    fill=ACCENT if state_name["on"] else BORDER, outline="")
+        k = state_name["pos"]
+        rounded_rect(c, 1, 1, w - 1, h - 1, h // 2 - 1, fill=mix(BORDER, ACCENT, k), outline="")
         m = 3
-        x = w - h + m if state_name["on"] else m
+        x = m + (w - h) * k
         c.create_oval(x, m, x + h - 2 * m, h - m, fill="white", outline="")
+
+    def slide(target, i=1, steps=9):
+        start = state_name.get("from", 1 - target)
+        t = i / steps
+        state_name["pos"] = start + (target - start) * (1 - (1 - t) ** 3)
+        draw()
+        if i < steps:
+            c.after(16, slide, target, i + 1, steps)
 
     def clicker(_e=None):
         new_title = not state_name["on"]
         if on_change(new_title) is not False:
             state_name["on"] = new_title
-            draw()
+            state_name["from"] = state_name["pos"]
+            slide(1.0 if new_title else 0.0)
 
     c.bind("<Button-1>", clicker)
     c.is_toggle_switch = True
@@ -3190,7 +5031,7 @@ def open_settings():
         settings_window.lift()
         return
     sk = root.winfo_fpixels("1i") / 96
-    top = settings_window = tk.Toplevel(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
+    top = settings_window = Window(root, bg=BG, padx=int(24 * sk), pady=int(20 * sk))
     top.title("Settings")
     top.resizable(False, False)
     top.transient(root)
@@ -3324,15 +5165,8 @@ def open_settings():
            "and Roblox may ignore it.",
            settings["free_ram"], setter("free_ram"), "♻", GREEN)
 
-    def set_clicker_enabled(v):
-        settings["clicker_enabled"] = v
-        save_settings(settings)
-        if not v:
-            toggle_clicker(False)
-        refresh()
-
     row(performance, "Use auto clicker",
-           "Shows the auto clicker and turns on F6. Use at your own risk: Roblox and "
+           "Same as the switch in the Add-ons tab; turns on F6. Use at your own risk: Roblox and "
            "many games do not allow auto clickers.",
            settings["clicker_enabled"], set_clicker_enabled, "➤", VIOLET)
     row(performance, "Arrange games after Play all",
@@ -3351,11 +5185,9 @@ def open_settings():
             return
         settings["theme"] = key_name
         save_settings(settings)
-        if messagebox.askyesno("Multi Roblox", f"Restart now to use the "
-                               f"{THEMES[key_name]['NAME']} theme?", parent=top):
-            restart_app()
-        else:
-            draw_swatches()
+        draw_swatches()
+        confirm(f"Restart to use {THEMES[key_name]['NAME']}?", "The theme is saved. Running games "
+                "keep running.", "Restart", restart_app, colour=ACCENT, cancel="Later")
 
     def draw_swatches():
         for w in swatches.winfo_children():
@@ -3455,6 +5287,23 @@ if len(sys.argv) == 4 and sys.argv[1] == "--account":
 processes = {}
 overlay = None
 root = tk.Tk()
+
+
+def log_callback_error(kind, value, trace):
+    """Errors inside the window's events are written to data/lag.log (a .pyw has no console)."""
+    import traceback
+    try:
+        with open(DATA_DIR / "lag.log", "a", encoding="utf-8") as file_path:
+            file_path.write(f"\n=== Error {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                            f"(v{VERSION}) ===\n")
+            file_path.write("".join(traceback.format_exception(kind, value, trace))[-4000:])
+    except OSError:
+        pass
+
+
+root.report_callback_exception = log_callback_error
+root.bind("<Escape>", lambda e: page_key(e, "<Escape>"), add="+")
+root.bind("<Return>", lambda e: page_key(e, "<Return>"), add="+")
 root.title("Multi Roblox")
 try:  # app icon (inside the exe, or next to the script)
     root.iconbitmap(default=sys.executable if EXE
@@ -3466,6 +5315,8 @@ root.configure(bg=BG)
 
 def dark_title_bar(w):
     """Dark title bar on Windows 10/11."""
+    if isinstance(w, Window):
+        return  # a page inside the main window: no title bar of its own
     try:
         w.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(w.winfo_id())
@@ -3499,11 +5350,11 @@ if not take_lock():
         in_background = list_games()
     except Exception:
         in_background = []
-    if in_background and messagebox.askyesno(
-            "Multi Roblox",
-            f"Roblox is still running ({len(in_background)} process"
-            + ("es" if len(in_background) != 1 else "") + "), maybe hidden in the background.\n\n"
-            "Close it and start Multi Roblox?"):
+    if in_background and startup_box(
+            "Roblox is still running",
+            f"{len(in_background)} Roblox process" + ("es are" if len(in_background) != 1 else " is")
+            + " open, maybe hidden in the background. Multi Roblox has to start first.",
+            "Close Roblox and start", "Cancel"):
         for pid, _ in in_background:
             try:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
@@ -3512,8 +5363,8 @@ if not take_lock():
                 pass
         time.sleep(1.5)
     if not take_lock():
-        messagebox.showerror(
-            "Multi Roblox",
+        startup_box(
+            "Multi Roblox could not start",
             ("Roblox is still running." if in_background else
              "Multi Roblox (or another multi-instance tool, like Bloxstrap) is already "
              "running, maybe hidden in the background.")
@@ -3526,46 +5377,126 @@ sk = root.winfo_fpixels("1i") / 96
 root.geometry(f"{int(490 * sk)}x{int(700 * sk)}")
 root.minsize(int(440 * sk), int(480 * sk))
 
-# Header: calm app bar with a thin gradient accent line at the bottom
-banner_height = int(78 * sk)
+# the Minimal theme has a dark grey gradient, too dark for the logo: use its accent there
+LOGO_A, LOGO_B = ((GRAD_A, GRAD_B) if max(int(GRAD_A[i:i + 2], 16) for i in (1, 3, 5)) > 90
+                  else (ACCENT, lighten(ACCENT, 45)))
+
+
+def logo_picture(size, back, fades=0):
+    """The app's mark: two tiles (several games at once), the front one with an M.
+    Drawn pixel by pixel with smooth edges, in the theme colours, see-through around it.
+    fades=n: returns n pictures, from almost invisible to fully visible."""
+    import struct
+    import zlib
+    u = size / 44
+
+    def rgb(colour):
+        return [int(colour[i:i + 2], 16) for i in (1, 3, 5)]
+
+    def tile(x, y, x1, y1, x2, y2, radius):  # how much of the pixel a rounded tile covers
+        qx = abs(x - (x1 + x2) / 2) - (x2 - x1) / 2 + radius
+        qy = abs(y - (y1 + y2) / 2) - (y2 - y1) / 2 + radius
+        away = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
+        return max(0.0, min(1.0, 0.5 - away * u))
+
+    m = ((10.9, 32.8), (10.9, 17.6), (19, 26.6), (27.1, 17.6), (27.1, 32.8))
+
+    def letter(x, y):
+        best = 99
+        for (ax, ay), (bx, by) in zip(m, m[1:]):
+            dx, dy = bx - ax, by - ay
+            t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+            best = min(best, math.hypot(x - ax - t * dx, y - ay - t * dy))
+        return max(0.0, min(1.0, 0.5 - (best - 2.15) * u))
+
+    def over(under, colour, k):
+        return [p + (q - p) * k for p, q in zip(under, colour)]
+
+    first, second = rgb(LOGO_A), rgb(LOGO_B)
+    behind = rgb(mix(back, LOGO_B, 0.6))
+    pixels = bytearray()
+    for j in range(size):
+        for i in range(size):
+            x, y = (i + 0.5) / u, (j + 0.5) / u
+            front = tile(x, y, 1, 7, 37, 43, 10.5)
+            # the back tile, minus a gap around the front one
+            rest = tile(x, y, 7.5, 1, 43, 36.5, 10.5) * (1 - tile(x, y, -1, 5, 39, 45, 12.5))
+            colour = behind
+            if front:
+                colour = over(first, second, (x + y - 8) / 72)
+                colour = over(colour, (255, 255, 255), letter(x, y))
+            pixels += bytes(max(0, min(255, round(v))) for v in colour)
+            pixels.append(round(255 * max(front, rest)))
+
+    def picture(strength):
+        data = bytearray(pixels)
+        data[3::4] = bytes(data[3::4]).translate(bytes(round(v * strength) for v in range(256)))
+        lines = b"".join(b"\0" + bytes(data[k:k + 4 * size])
+                         for k in range(0, len(data), 4 * size))
+
+        def chunk(kind, body):
+            return (struct.pack(">I", len(body)) + kind + body
+                    + struct.pack(">I", zlib.crc32(kind + body)))
+
+        return tk.PhotoImage(data=b"\x89PNG\r\n\x1a\n" + chunk(
+            b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(lines, 6)) + chunk(b"IEND", b""))
+
+    if fades:
+        return [picture((k + 1) / fades) for k in range(fades)]
+    return picture(1)
+
+
+# Header: logo, name, who is playing, Add account
+banner_height = int(80 * sk)
 banner = tk.Canvas(root, height=banner_height, highlightthickness=0, bg=BG)
 banner.pack(fill="x")
-ACCENT_LINE = max(2, int(2 * sk))
-
-
-def draw_banner(_e=None):
-    w = banner.winfo_width()
-    banner.delete("grad")
-    banner.create_rectangle(0, 0, w, banner_height, fill=mix(BG, CARD, 0.55), outline="",
-                            tags="grad")
-    ga = [int(GRAD_A[i:i + 2], 16) for i in (1, 3, 5)]
-    gb = [int(GRAD_B[i:i + 2], 16) for i in (1, 3, 5)]
-    for x in range(0, w, 4):
-        t = x / max(1, w - 1)
-        colour = "#" + "".join(f"{int(ga[k] + (gb[k] - ga[k]) * t):02x}" for k in range(3))
-        banner.create_line(x, banner_height - ACCENT_LINE // 2 - 1, x + 4,
-                           banner_height - ACCENT_LINE // 2 - 1, fill=colour,
-                           width=ACCENT_LINE, tags="grad")
-    banner.tag_lower("grad")
-
-
-banner.bind("<Configure>", draw_banner)
-d = int(40 * sk)
 px = int(22 * sk)
-logo_y = (banner_height - ACCENT_LINE) // 2
-rounded_rect(banner, px, logo_y - d // 2, px + d, logo_y + d // 2, int(12 * sk), fill=ACCENT,
-             outline="", tags="tresc")
-banner.create_text(px + d // 2, logo_y, text="M", fill="white",
-                   font=("Segoe UI", 15, "bold"), tags="tresc")
-text_x = px + d + int(13 * sk)
-title_id = banner.create_text(text_x, logo_y - int(9 * sk), text="Multi Roblox",
-                   anchor="w", fill=TEXT, font=("Segoe UI", 14, "bold"), tags="tresc")
-info_dot = banner.create_text(text_x, logo_y + int(12 * sk), anchor="w", text="●",
-                   fill=MUTED, font=("Segoe UI", 7), tags="tresc")
-info_id = banner.create_text(text_x + int(13 * sk), logo_y + int(12 * sk), anchor="w",
-                   text="Multi-instance active", fill=MUTED,
-                   font=("Segoe UI", 9), tags="tresc")
-bw, bh = int(128 * sk), int(36 * sk)
+logo_y = banner_height // 2
+banner.create_line(0, banner_height - 1, 5000, banner_height - 1, fill=BORDER)
+banner.logo = logo_picture(int(46 * sk), BG)  # keep a reference
+banner.create_image(px, logo_y, image=banner.logo, anchor="w")
+text_x = px + int(58 * sk)
+title_id = banner.create_text(text_x, logo_y - int(14 * sk), text="Multi Roblox", anchor="w",
+                              fill=TEXT, font=("Segoe UI", 16, "bold"))
+bw, bh = int(130 * sk), int(36 * sk)
+header_info = {"shown": None}
+
+
+def draw_header_info(running, memory):
+    """Second line of the header: avatars of the accounts in game, or a short text."""
+    playing = [k for k in ordered_accounts() if k in in_game.values()] if running else []
+    size = int(20 * sk)
+    pictures = [small_avatar(k, size - 2) for k in playing[:4]]
+    now = (running, round(memory, 1), tuple(playing), tuple(bool(i) for i in pictures))
+    if header_info["shown"] == now:
+        return
+    header_info["shown"] = now
+    banner.delete("info")
+    y = logo_y + int(15 * sk)
+    x = text_x + (int(2 * sk) if playing else 0)
+    for name, picture in zip(playing[:4], pictures):
+        colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
+        for grow, fill in ((3.5, BG), (2, GREEN), (0.5, BG), (-0.5, colour if not picture
+                                                              else mix(CARD, colour, 0.35))):
+            banner.create_oval(x - grow, y - size / 2 - grow, x + size + grow,
+                               y + size / 2 + grow, fill=fill, outline="", tags="info")
+        if picture:
+            banner.create_image(x + size / 2, y, image=picture, tags="info")
+        else:
+            banner.create_text(x + size / 2, y, text=name[0].upper(), fill="white",
+                               font=("Segoe UI", 8, "bold"), tags="info")
+        x += int(size * 1.0)
+    if playing:
+        x += int(9 * sk)
+    elif running:
+        q = int(7 * sk)
+        banner.create_oval(x, y - q / 2, x + q, y + q / 2, fill=GREEN, outline="", tags="info")
+        x += int(13 * sk)
+    banner.pictures = pictures
+    banner.create_text(x, y, anchor="w", tags="info", font=("Segoe UI", 9),
+                       text=f"{running} in game, {memory:.1f} GB" if running
+                       else "No one is playing", fill=TEXT_2 if running else MUTED)
 
 
 header_button_bg = [None]
@@ -3577,20 +5508,24 @@ def draw_header_button(w):
     x2, y1 = w - px, logo_y - bh // 2
     header_button_bg[0] = rounded_rect(banner, x2 - bw, y1, x2, y1 + bh, int(11 * sk),
                                        fill=ACCENT, outline="", tags=("btn", "tresc"))
-    banner.create_text(x2 - bw // 2, logo_y, text="+  Add account", fill="white",
+    cx, q = x2 - bw + int(20 * sk), int(5 * sk)
+    for line in ((cx - q, logo_y, cx + q, logo_y), (cx, logo_y - q, cx, logo_y + q)):
+        banner.create_line(*line, fill="white", width=max(2, int(2 * sk)), capstyle="round",
+                           tags=("btn", "tresc"))
+    banner.create_text(cx + int(13 * sk), logo_y, text="Add account", fill="white", anchor="w",
                        font=("Segoe UI", 10, "bold"), tags=("btn", "tresc"))
 
 
 def highlight_button(on):
     banner.configure(cursor="hand2" if on else "")
     if header_button_bg[0]:
-        banner.itemconfigure(header_button_bg[0], fill=lighten(ACCENT) if on else ACCENT)
+        fade_colour(banner, header_button_bg[0], lighten(ACCENT) if on else ACCENT)
 
 
 banner.tag_bind("btn", "<Enter>", lambda e: highlight_button(True))
 banner.tag_bind("btn", "<Leave>", lambda e: highlight_button(False))
 banner.tag_bind("btn", "<Button-1>", lambda e: add_account())
-banner.bind("<Configure>", lambda e: (draw_banner(), draw_header_button(e.width)), add="+")
+banner.bind("<Configure>", lambda e: draw_header_button(e.width), add="+")
 
 # Version chip next to the title: click to open "What's new"
 _x1, _y1, _x2, _y2 = banner.bbox(title_id)
@@ -3600,12 +5535,12 @@ badge_bg = rounded_rect(banner, _bx, _by - _bh // 2, _bx + _bw, _by + _bh // 2, 
                         fill=CARD, outline=BORDER, tags=("version", "tresc"))
 banner.create_text(_bx + int(9 * sk), _by, text=f"v{VERSION}", fill=MUTED, anchor="w",
                    font=("Segoe UI", 8, "bold"), tags=("version", "tresc"))
-banner.create_text(_bx + _bw - int(9 * sk), _by, text="✦", fill=GRAD_B, anchor="e",
+banner.create_text(_bx + _bw - int(9 * sk), _by, text="✦", fill=LOGO_B, anchor="e",
                    font=("Segoe UI Symbol", 8, "bold"), tags=("version", "tresc"))
 banner.tag_bind("version", "<Enter>", lambda e: (banner.configure(cursor="hand2"),
-                                                 banner.itemconfigure(badge_bg, outline=ACCENT)))
+                                                 fade_colour(banner, badge_bg, ACCENT, "outline")))
 banner.tag_bind("version", "<Leave>", lambda e: (banner.configure(cursor=""),
-                                                 banner.itemconfigure(badge_bg, outline=BORDER)))
+                                                 fade_colour(banner, badge_bg, BORDER, "outline")))
 banner.tag_bind("version", "<Button-1>", lambda e: show_changelog())
 banner.bind("<Configure>", lambda e: banner.itemconfigure(
     "version", state="normal" if e.width - px - bw > _bx + _bw + int(8 * sk) else "hidden"),
@@ -3614,8 +5549,7 @@ banner.bind("<Configure>", lambda e: banner.itemconfigure(
 # Join-a-game card
 middle = tk.Frame(root, bg=BG)
 middle.pack(fill="x", padx=22, pady=(18, 10))
-update_bar = tk.Frame(root, bg=ACCENT)  # shown only when an update is available
-update_text = tk.StringVar()
+update_bar = tk.Frame(root, bg=BG)  # shown only when an update is available
 join_canvas, join_inner, _ = card(middle, height_px=116)
 join_canvas.pack(fill="x")
 join_head = tk.Frame(join_inner, bg=CARD)
@@ -3628,7 +5562,7 @@ _tile.pack(side="left")
 _jt = tk.Frame(join_head, bg=CARD)
 _jt.pack(side="left", padx=10)
 tk.Label(_jt, text="Join a game", bg=CARD, fg=TEXT, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-tk.Label(_jt, text="Used by Play. Empty = Roblox home page.", bg=CARD, fg=MUTED,
+tk.Label(_jt, text="Used by Play. Empty = pick a game on the Roblox website.", bg=CARD, fg=MUTED,
          font=("Segoe UI", 8)).pack(anchor="w")
 join_row = tk.Frame(join_inner, bg=CARD)
 join_row.pack(fill="x")
@@ -3685,7 +5619,8 @@ for _i, _b in enumerate((arrange_btn, minimize_btn, stats_btn, settings_btn)):
     footer.grid_columnconfigure(_i, weight=1, uniform="tabs")
     _b.grid(row=0, column=_i, sticky="nsew", padx=4, pady=4)
 
-# Scrollable account list
+# Tabs (fixed) and the scrollable account list
+tabs_holder = tk.Frame(root, bg=BG)
 area = tk.Frame(root, bg=BG)
 area.pack(fill="both", expand=True, padx=22)
 list_canvas = tk.Canvas(area, bg=BG, highlightthickness=0)
@@ -3706,8 +5641,19 @@ def on_scroll(start_pos, end_pos):
 
 
 list_canvas.configure(yscrollcommand=on_scroll)
-root.bind_all("<MouseWheel>", lambda e: list_canvas.yview_scroll(-e.delta // 120, "units")
-              if account_list.winfo_height() > list_canvas.winfo_height() else None)
+def mouse_wheel(e):
+    """The wheel scrolls the newest open page (wherever the mouse is), else the list."""
+    for page in reversed(open_pages):
+        if page.winfo_exists():
+            handler = page.keys.get("<MouseWheel>")
+            if handler:
+                handler(e)
+            return
+    if account_list.winfo_height() > list_canvas.winfo_height():
+        list_canvas.yview_scroll(-e.delta // 120, "units")
+
+
+root.bind_all("<MouseWheel>", mouse_wheel)
 list_canvas.pack(side="left", fill="both", expand=True)
 
 refresh()
@@ -3747,6 +5693,7 @@ avatar_size_cache[0] = avatar_size()
 threading.Thread(target=avatar_thread, daemon=True).start()
 threading.Thread(target=hotkey_thread, daemon=True).start()
 root.after(250, clicker_loop)
+root.after(500, pulse_loop)
 if settings["last_version"] != VERSION:
     if settings["last_version"]:  # updated (not a fresh install)
         root.after(3000 if settings["welcome"] else 600, show_changelog)
@@ -3755,10 +5702,8 @@ if settings["last_version"] != VERSION:
 if settings["auto_update"] and REPO and EXE:
     threading.Thread(target=check_updates, daemon=True).start()
 root.protocol("WM_DELETE_WINDOW", close_app)
+if settings["welcome"]:
+    welcome_screen()  # drawn before the window shows, so the app never flashes first
 root.deiconify()
 dark_title_bar(root)
-if settings["welcome"]:
-    start_overlay(title_text=f"Welcome, {user_name()}",
-                   subtitle_text=f"{os.environ.get('COMPUTERNAME', 'this PC')}  \u2022  Starting Multi Roblox...",
-                   seconds_total=2.5)
 root.mainloop()

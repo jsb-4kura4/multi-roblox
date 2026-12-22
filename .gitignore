@@ -14,3 +14,8 @@ Output/
 *.spec
 __pycache__/
 *.log
+
+# my own publishing scripts (never upload)
+publish_update.bat
+publish_info.bat
+fix_release_zip.bat
