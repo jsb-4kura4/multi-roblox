@@ -2,6 +2,20 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.5
+
+- Kill button on every account that is in game
+- Go back to a previous version in Settings, just in case
+- Accounts are now tiles, two per row: drag a whole tile to change the order
+- Redesigned main window: cleaner header, softer corners, new bottom bar
+- Groups are shown as one clean panel with small account avatars
+- Redesigned Settings: icons for every option and clearer sections
+- Settings and What's new never open bigger than the app window
+- Faster start and fewer false antivirus warnings (new app build)
+- Fixed avatars and usernames not appearing on the account cards
+- Fixed the Profile section being called Accounts in Settings
+- Multi Roblox is now open source (MIT License)
+
 ## 1.0.4
 
 - Real Roblox avatars and usernames on the account cards

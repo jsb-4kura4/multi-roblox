@@ -1,0 +1,16 @@
+# personal data: logins and settings (never upload!)
+data/
+dane/
+accounts/
+konta/
+*.json
+!package.json
+
+# build output
+build/
+dist/
+Output/
+*.exe
+*.spec
+__pycache__/
+*.log

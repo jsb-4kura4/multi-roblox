@@ -93,11 +93,27 @@ Everything stays on your PC, in the `data` folder next to the program. Logins ar
 A Roblox process is still running in the background. Let Multi Roblox close it, or end it in Task Manager (`Ctrl + Shift + Esc`).
 
 **My antivirus warns about the program.**
-The program is not code-signed, which some antivirus programs flag. If you downloaded it from this page, it is safe to allow it.
+The program is not code-signed, which some antivirus programs flag. You can read the full source code in this repository, or build it yourself.
 
 ## Source code
 
-Multi Roblox is **closed source**: this repository contains the releases, the description and the changelog, not the source code. See [LICENSE.md](LICENSE.md).
+Multi Roblox is **open source** under the [MIT License](LICENSE).
+The whole app is a single Python file: [`MultiRoblox.pyw`](MultiRoblox.pyw).
+
+**Run from source**
+
+1. Install [Python 3.13](https://www.python.org/downloads/) (tick *Add Python to PATH*).
+2. Download this repository and double-click `MultiRoblox.pyw`.
+   On the first start it installs its only dependency, `pywebview`.
+
+**Build the installer yourself**
+
+- `build_exe.bat` builds the app into `dist\MultiRoblox` with PyInstaller.
+- `build_installer.bat` builds `Output\MultiRoblox_Setup.exe` with [Inno Setup](https://jrsoftware.org/isinfo.php) (installed automatically with winget if missing).
+
+Your accounts are stored in the `data` folder, which is never part of the repository (see `.gitignore`).
+
+Bug reports and pull requests are welcome.
 
 ## Disclaimer
 
