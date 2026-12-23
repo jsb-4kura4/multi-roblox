@@ -60,11 +60,15 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.8": ["New: after Minimize the button becomes Restore and brings the game windows back",
+              "Fixed: Stats chart bars stuck out of the chart on long play days",
+              "Fixed: a stray \"Version x.y.z\" line in What's new",
+              "Look: What's new and the update window show NEW / FIX / LOOK labels; the update window scrolls"],
     "1.0.7": ["New: reordering accounts carries the whole tile with a glow, and it glides into its new place",
               "New: the window has a fixed size, so it can no longer be stretched or lag when resized",
               "Fixed: the app lagged when the window was resized (most of all with group tiles)",
@@ -1709,6 +1713,7 @@ def refresh_states():
         avatars["changed"] = False
         refresh()  # new avatar pictures
     show_states()
+    sync_minimized()
     root.after(1500, refresh_states)
 
 
@@ -2469,8 +2474,9 @@ def show_stats():
         cx1, cx2 = pad + int(14 * sk), w - pad - int(14 * sk)
         base = y + ch - int(28 * sk)
         peak = max([sum(seconds(d, k) for k in accounts) for d in days] + [60])
-        step = 3600 if peak > 2 * 3600 else 1800 if peak > 3600 else 900
-        lines = max(1, min(4, int(peak // step) + 1))
+        step = next((st for st in (900, 1800, 3600, 7200, 10800, 14400, 21600, 43200)
+                     if math.ceil(peak / st) <= 4), 86400)  # at most 4 guide lines
+        lines = max(1, math.ceil(peak / step))
         scale = (base - y - int(22 * sk)) / (step * lines)
         for i in range(1, lines + 1):  # guide lines with hours
             ly = base - i * step * scale
@@ -2489,10 +2495,12 @@ def show_stats():
                 colour = account_colour(k)
                 last = j == len(parts) - 1
                 if last:
-                    rounded_rect(c, bx, top_y - hgt, bx + bar, top_y + min(4, hgt),
-                                 min(int(5 * sk), bar / 2), fill=colour, outline="", tags=f"d{i}")
-                    c.create_rectangle(bx, top_y - min(4, hgt) / 2, bx + bar, top_y,
-                                       fill=colour, outline="", tags=f"d{i}")
+                    # rounded top; the bottom stays square, on the base line or on the bar below
+                    rad = min(int(5 * sk), bar / 2, hgt)
+                    rounded_rect(c, bx, top_y - hgt, bx + bar, top_y, rad, fill=colour,
+                                 outline="", tags=f"d{i}")
+                    c.create_rectangle(bx, top_y - min(rad, hgt), bx + bar, top_y, fill=colour,
+                                       outline="", tags=f"d{i}")
                 else:
                     c.create_rectangle(bx, top_y - hgt, bx + bar, top_y, fill=colour,
                                        outline="", tags=f"d{i}")
@@ -4359,14 +4367,18 @@ def monitor():
             fast_monitor.wait(10)
 
 
-def minimize_games():
+minimized = {"on": False}
+
+
+def visible_game_windows():
+    """The visible windows of the running Roblox games."""
     try:
         pids = {p for p, _ in list_games()}
     except Exception:
         pids = set()
+    found = []
     if not pids:
-        status.set("No games are running.")
-        return
+        return found
     u32 = ctypes.windll.user32
     PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -4374,11 +4386,58 @@ def minimize_games():
         pid = wintypes.DWORD()
         u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value in pids and u32.IsWindowVisible(hwnd):
-            u32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            found.append(hwnd)
         return True
 
     u32.EnumWindows(PROC(cb), 0)
-    status.set(f"Minimized {len(pids)} game window" + ("s." if len(pids) != 1 else "."))
+    return found
+
+
+def show_minimize_button():
+    if minimized["on"]:
+        minimize_btn.set_look("restore", "Restore")
+    else:
+        minimize_btn.set_look("minimize", "Minimize")
+
+
+def minimize_games():
+    """Minimizes all game windows; the same button then brings them back."""
+    windows_now = visible_game_windows()
+    if not windows_now and not minimized["on"]:
+        status.set("No games are running.")
+        return
+    u32 = ctypes.windll.user32
+    if minimized["on"]:
+        hidden = [h for h in windows_now if u32.IsIconic(h)]
+        for hwnd in hidden:
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        minimized["on"] = False
+        show_minimize_button()
+        status.set(f"Restored {len(hidden)} game window" + ("s." if len(hidden) != 1 else "."))
+        return
+    if not windows_now:
+        status.set("No games are running.")
+        return
+    for hwnd in windows_now:
+        u32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    minimized["on"] = True
+    show_minimize_button()
+    status.set(f"Minimized {len(windows_now)} game window" + ("s" if len(windows_now) != 1 else "")
+               + ". Click Restore to bring them back.")
+
+
+def sync_minimized():
+    """The button goes back to Minimize when the windows were restored another way
+    (clicked in the taskbar, Arrange, Play) or the games were closed."""
+    if not minimized["on"]:
+        return
+    try:
+        u32 = ctypes.windll.user32
+        if not any(u32.IsIconic(h) for h in visible_game_windows()):
+            minimized["on"] = False
+            show_minimize_button()
+    except Exception:
+        pass
 
 
 # ---------- Updates (GitHub Releases; installed only after the user clicks Update)
@@ -4624,28 +4683,55 @@ def ask_update():
     d = Window(root, bg=BG, padx=int(24 * sk), pady=int(22 * sk))
     d.title("Update")
     tk.Label(d, text=f"Update to {update_info['version']}?", bg=BG, fg=TEXT,
-             font=("Segoe UI", 16, "bold")).pack(anchor="w")
-    tk.Label(d, text=f"You have {VERSION} now.", bg=BG, fg=MUTED,
+             font=("Segoe UI", 17, "bold")).pack(anchor="w")
+    tk.Label(d, text=f"You have {VERSION}. This is what is new:", bg=BG, fg=MUTED,
              font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
     lines = [l.strip().lstrip("-*• ").strip() for l in update_info.get("notes", "").splitlines()]
-    lines = [l for l in lines if l and "sha256" not in l.lower() and not l.startswith("#")]
+    lines = [l for l in lines if l and "sha256" not in l.lower() and not l.startswith("#")
+             and not re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", l, re.I)]
     if lines:
-        c, box = panel(d, 380, padx=16, pady=12)
-        c.pack(fill="x")
-        for line in lines[:6]:
-            row_frame = tk.Frame(box, bg=CARD)
-            row_frame.pack(fill="x", pady=2)
-            tk.Label(row_frame, text="•", bg=CARD, fg=VIOLET,
-                     font=("Segoe UI", 10, "bold")).pack(side="left", anchor="n")
-            tk.Label(row_frame, text=line if len(line) <= 110 else line[:109] + "…", bg=CARD,
-                     fg=TEXT_2, font=("Segoe UI", 9), justify="left", anchor="w",
-                     wraplength=int(320 * sk)).pack(side="left", padx=(6, 0))
-        if len(lines) > 6:
-            tk.Label(box, text=f"and {len(lines) - 6} more", bg=CARD, fg=FAINT,
-                     font=("Segoe UI", 9)).pack(anchor="w", padx=(int(14 * sk), 0), pady=(2, 0))
+        box_w, box_h = int(392 * sk), int(250 * sk)
+        frame = tk.Canvas(d, width=box_w, height=box_h, bg=BG, highlightthickness=0)
+        frame.pack(anchor="w")
+        inset = int(10 * sk)
+        view = tk.Canvas(frame, bg=CARD, highlightthickness=0, width=box_w - 2 * inset - int(8 * sk),
+                         height=box_h - 2 * inset)
+        frame.create_window(inset, inset, window=view, anchor="nw")
+        view_w = box_w - 2 * inset - int(8 * sk)
+        end = draw_change_lines(view, lines, int(6 * sk), int(8 * sk), view_w, sk) + int(2 * sk)
+        box_h = min(box_h, end + 2 * inset)  # a short list gets a short box
+        frame.configure(height=box_h)
+        rounded_rect(frame, 1, 1, box_w - 1, box_h - 1, int(16 * sk), fill=CARD, outline=BORDER,
+                     tags="bg")
+        frame.tag_lower("bg")
+        view_h = box_h - 2 * inset
+        view.configure(height=view_h)
+        view.configure(scrollregion=(0, 0, view_w, max(end, view_h)))
+        if end > view_h:
+            def move_thumb(*_):
+                first, last = view.yview()
+                top = inset + first * (box_h - 2 * inset)
+                bottom = inset + last * (box_h - 2 * inset)
+                frame.delete(thumb_tag)
+                rounded_rect(frame, box_w - inset - 4 * sk, top + 2, box_w - inset + 1 * sk,
+                             bottom - 2, 2, fill=mix(CARD, TEXT, 0.3), outline="", tags=thumb_tag)
+
+            thumb_tag = "thumb"
+            view.configure(yscrollcommand=move_thumb)
+            move_thumb()
+
+            def wheel(e):
+                view.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+            d.bind("<MouseWheel>", wheel)
+            view.bind("<MouseWheel>", wheel)
+            frame.bind("<MouseWheel>", wheel)
+            hint = "Scroll to see everything"
+            tk.Label(d, text=hint, bg=BG, fg=FAINT, font=("Segoe UI", 8)).pack(anchor="w",
+                                                                                pady=(4, 0))
     tk.Label(d, text="Multi Roblox closes, updates and opens again.\n"
                      "Running games keep running.", bg=BG, fg=MUTED, justify="left",
-             font=("Segoe UI", 9)).pack(anchor="w", pady=(12, 16))
+             font=("Segoe UI", 9)).pack(anchor="w", pady=(10, 14))
     row_frame = tk.Frame(d, bg=BG)
     row_frame.pack(fill="x")
 
@@ -4803,12 +4889,54 @@ def fetch_changelog():
             for release in json.loads(response.read().decode("utf-8")):
                 content = re.sub(r"sha256[:\s]+[0-9a-fA-F]{64}", "", release.get("body") or "")
                 lines = [l.strip(" -*•\t") for l in content.splitlines() if l.strip(" -*•\t")]
+                # a bare "Version 1.0.7" / "v1.0.7" / "# ..." heading line is not a change
+                lines = [l for l in lines if not re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", l, re.I)
+                         and not l.startswith("#")]
                 version_str = str(release.get("tag_name", "")).lstrip("vV")
                 if version_str and lines:
                     github_changelog[version_str] = lines
     except Exception:
         pass
     github_changelog["_done"] = True
+
+
+CHANGE_KINDS = {"new": ("NEW", "GREEN"), "fixed": ("FIX", "AMBER"), "look": ("LOOK", "VIOLET")}
+
+
+def draw_change_lines(area, items, pad_x, y, w, sk):
+    """List of changes on a canvas: a coloured NEW / FIX / LOOK chip and the text; returns the
+    y below the last line. Used by What's new and by the update window."""
+    chip_w = int(40 * sk)
+    prefixed = kinds_used(items)
+    # fixes first, then new things, then looks; the order inside each group is kept
+    order = {"fixed": 0, "new": 1, "look": 2}
+    items = sorted(items, key=lambda l: order.get(l.partition(": ")[0].strip().lower(), 3))
+    for line in items:
+        kind, _, rest = line.partition(": ")
+        kind_key = kind.strip().lower()
+        if kind_key not in CHANGE_KINDS or not rest:
+            kind_key, rest = None, line
+        rest = rest[:1].upper() + rest[1:]
+        text_x = pad_x + (chip_w + int(12 * sk) if prefixed else 0)
+        item = area.create_text(text_x, y, text=rest, anchor="nw", fill=TEXT_2,
+                                font=("Segoe UI", 9), justify="left",
+                                width=max(100, w - pad_x - text_x))
+        x1, y1, x2, y2 = area.bbox(item)
+        if kind_key:
+            name, colour_name = CHANGE_KINDS[kind_key]
+            colour = globals()[colour_name]
+            line_h = int(18 * sk)
+            rounded_rect(area, pad_x, y1 + 1, pad_x + chip_w, y1 + 1 + line_h, line_h / 2,
+                         fill=mix(CARD, colour, 0.18), outline="")
+            area.create_text(pad_x + chip_w / 2, y1 + 1 + line_h / 2, text=name,
+                             fill=colour, font=("Segoe UI", 7, "bold"))
+        y = max(y2, y1 + int(20 * sk)) + int(8 * sk)
+    return y
+
+
+def kinds_used(items):
+    return any(l.partition(": ")[0].strip().lower() in ("new", "fixed", "look") and ": " in l
+               for l in items)
 
 
 def show_changelog():
@@ -4858,34 +4986,35 @@ def show_changelog():
         top = area.canvasy(0)
         view.update(shown=all_items, width=w)
         area.delete("all")
-        pad_x, pad_y = int(16 * sk), int(14 * sk)
+        pad_x, pad_y = int(18 * sk), int(16 * sk)
         y = int(5 * sk)
         for version_str in sorted(all_items, key=version_tuple, reverse=True):
             card_top = y
             y += pad_y
             head = area.create_text(pad_x, y, text=f"Version {version_str}", anchor="nw",
-                                    fill=TEXT, font=("Segoe UI", 12, "bold"))
+                                    fill=TEXT, font=("Segoe UI", 13, "bold"))
             _, hy1, hx2, hy2 = area.bbox(head)
             label = ("CURRENT", GREEN) if version_str == VERSION else (
                 ("NEW", ACCENT) if version_tuple(version_str) > version_tuple(VERSION) else None)
             if label:
-                chip = area.create_text(hx2 + int(16 * sk), (hy1 + hy2) / 2, text=label[0],
+                chip = area.create_text(hx2 + int(14 * sk), (hy1 + hy2) / 2, text=label[0],
                                         anchor="w", fill="white", font=("Segoe UI", 7, "bold"))
                 x1, y1, x2, y2 = area.bbox(chip)
-                area.create_rectangle(x1 - 5, y1 - 2, x2 + 5, y2 + 2, fill=label[1], outline="")
+                rounded_rect(area, x1 - 7, y1 - 2, x2 + 7, y2 + 2, (y2 - y1 + 4) / 2,
+                             fill=label[1], outline="")
                 area.tag_raise(chip)
-            y = hy2 + int(8 * sk)
-            for line in all_items[version_str]:
-                area.create_text(pad_x, y, text="•", anchor="nw", fill=VIOLET,
-                                 font=("Segoe UI", 10, "bold"))
-                item = area.create_text(pad_x + int(17 * sk), y, text=line, anchor="nw",
-                                        fill=TEXT_2, font=("Segoe UI", 9), justify="left",
-                                        width=min(int(310 * sk), w - 2 * pad_x - int(17 * sk)))
-                y = area.bbox(item)[3] + int(6 * sk)
-            y += pad_y - int(6 * sk)
+            items = all_items[version_str]
+            area.create_text(w - pad_x, (hy1 + hy2) / 2, anchor="e", fill=FAINT,
+                                     text=f"{len(items)} change" + ("s" if len(items) != 1 else ""),
+                                     font=("Segoe UI", 8))
+            y = hy2 + int(12 * sk)
+            area.create_line(pad_x, y, w - pad_x, y, fill=BORDER)
+            y += int(12 * sk)
+            y = draw_change_lines(area, items, pad_x, y, w, sk)
+            y += pad_y - int(10 * sk)
             area.tag_lower(rounded_rect(area, 1, card_top, w - 1, y, int(18 * sk), fill=CARD,
                                         outline=BORDER))
-            y += int(10 * sk)
+            y += int(12 * sk)
         area.configure(scrollregion=(0, 0, w, y))
         area.yview_moveto(max(0.0, top) / max(1, y))  # stay where the reader was
 
@@ -6226,6 +6355,11 @@ def icon_picture(kind, size, back, strength=1.0):
             bar = cover(box(x, y, 5, 19, 19, 22.5, 1.75))
             arrow = cover(stroke(x, y, ((8, 7.5), (12, 11.5), (16, 7.5)), 1.35))
             return bar, window, arrow * window
+        if kind == "restore":
+            window = cover(box(x, y, 2, 8, 22, 22, 4))
+            bar = cover(box(x, y, 5, 1.5, 19, 5, 1.75))
+            arrow = cover(stroke(x, y, ((8, 16.5), (12, 12.5), (16, 16.5)), 1.35))
+            return bar, window, arrow * window
         if kind == "stats":
             back = cover(box(x, y, 1.5, 1.5, 22.5, 22.5, 6))
             bars = max(cover(box(x, y, 5.5, 12.5, 8.5, 18.5, 1.5)),
@@ -6281,9 +6415,16 @@ def footer_button(kind, txt, action):
     sk = root.winfo_fpixels("1i") / 96
     b = tk.Frame(footer, bg=CARD, cursor="hand2")
     size = int(24 * sk)
-    pictures = (icon_picture(kind, size, CARD, 0.85), icon_picture(kind, size, BORDER, 1.0))
-    icon = tk.Label(b, image=pictures[0], bg=CARD, cursor="hand2")
-    icon.pictures = pictures  # keep a reference
+    looks = {}
+
+    def pictures_for(k):
+        if k not in looks:
+            looks[k] = (icon_picture(k, size, CARD, 0.85), icon_picture(k, size, BORDER, 1.0))
+        return looks[k]
+
+    now = {"kind": kind}
+    icon = tk.Label(b, image=pictures_for(kind)[0], bg=CARD, cursor="hand2")
+    icon.looks = looks  # keep references
     icon.pack(pady=(8, 2))
     label = tk.Label(b, text=txt, bg=CARD, fg=MUTED, font=("Segoe UI", 8, "bold"), cursor="hand2")
     label.pack(pady=(0, 7))
@@ -6292,9 +6433,15 @@ def footer_button(kind, txt, action):
     def hover(on):
         for w in parts:
             w.configure(bg=BORDER if on else CARD)
-        icon.configure(image=pictures[1 if on else 0])
+        icon.configure(image=pictures_for(now["kind"])[1 if on else 0])
         label.configure(fg=TEXT if on else MUTED)
 
+    def set_look(new_kind, new_text):
+        now["kind"] = new_kind
+        label.configure(text=new_text)
+        icon.configure(image=pictures_for(new_kind)[1 if inside(b) else 0])
+
+    b.set_look = set_look
     for w in parts:
         w.bind("<Button-1>", action)
     b.bind("<Enter>", lambda e: hover(True))

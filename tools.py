@@ -27,5 +27,38 @@ elif command == "repo":
     print(current)
 elif command == "notes":
     sha = hashlib.sha256(Path(sys.argv[3]).read_bytes()).hexdigest()
-    text = sys.argv[2].strip() or "Improvements and fixes."
+    import ast
+    typed = sys.argv[2].strip()
+    # a typed "Version 1.0.8" (or nothing) says nothing about the changes
+    if re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", typed, re.I):
+        typed = ""
+    # the list of changes comes from the CHANGELOG written in the app for this version
+    current = re.search(r'^VERSION = "(.+?)"', APP.read_text(encoding="utf-8"), re.M).group(1)
+    changes = []
+    try:
+        tree = ast.parse(APP.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "CHANGELOG":
+                changes = ast.literal_eval(node.value).get(current, [])
+    except Exception:
+        changes = []
+    lines = ([typed] if typed else []) + list(changes)
+    text = "\n".join(f"- {line}" for line in lines) or "Improvements and fixes."
     Path("notes.md").write_text(f"{text}\n\nsha256: {sha}\n", encoding="utf-8")
+elif command == "rewrite":
+    # rewrite the notes of an already published release: list of changes + the old sha256 line
+    import ast
+    old_body = Path(sys.argv[2]).read_text(encoding="utf-8", errors="ignore")
+    wanted = sys.argv[3]
+    sha_line = re.search(r"sha256[:\s]+[0-9a-fA-F]{64}", old_body)
+    changes = []
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "CHANGELOG":
+            changes = ast.literal_eval(node.value).get(wanted, [])
+    if not changes or not sha_line:
+        print("nothing to rewrite")
+        sys.exit(1)
+    text = "\n".join(f"- {line}" for line in changes)
+    Path("notes.md").write_text(f"{text}\n\n{sha_line.group(0)}\n", encoding="utf-8")
+    print("ok")

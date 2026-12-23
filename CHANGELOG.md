@@ -2,6 +2,13 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.8
+
+- New: after Minimize the button becomes Restore and brings the game windows back
+- Fixed: Stats chart bars stuck out of the chart on long play days
+- Fixed: a stray "Version x.y.z" line in What's new
+- Look: What's new and the update window show NEW / FIX / LOOK labels; the update window scrolls
+
 ## 1.0.7
 
 - New: reordering accounts carries the whole tile with a glow, and it glides into its new place
