@@ -21,6 +21,46 @@ import tkinter as tk
 from ctypes import wintypes
 from pathlib import Path
 
+
+def install_safe_urlopen():
+    """Some PCs fail the HTTPS check of Python (an antivirus that scans HTTPS, missing Windows
+    root certificates). The check stays ON: only when it fails, the same request is retried with
+    a slightly more tolerant list of trusted certificates, then with the bundled certifi list."""
+    import urllib.error
+    import urllib.request
+    real_urlopen = urllib.request.urlopen
+
+    def contexts(ssl):
+        relaxed = ssl.create_default_context()  # Windows certificates, without the strict X509 flag
+        relaxed.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        yield relaxed
+        try:
+            import certifi
+            yield ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            return
+
+    def safe_urlopen(url, *args, **kwargs):
+        try:
+            return real_urlopen(url, *args, **kwargs)
+        except urllib.error.URLError as err:
+            import ssl
+            if not isinstance(getattr(err, "reason", None), ssl.SSLCertVerificationError) \
+                    or "context" in kwargs:
+                raise
+            last = err
+            for context in contexts(ssl):
+                try:
+                    return real_urlopen(url, *args, context=context, **kwargs)
+                except urllib.error.URLError as again:
+                    last = again
+            raise last
+
+    urllib.request.urlopen = safe_urlopen
+
+
+install_safe_urlopen()
+
 # Colour themes (Settings -> Appearance). The chosen one is applied at start-up.
 THEMES = {
     "aurora": dict(NAME="Aurora", BG="#0b0d12", CARD="#151922", BORDER="#252b38",
@@ -60,11 +100,16 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.9": ["New: Friends page lists the friends who are in a game, with a Join button for an account or a whole group",
+              "New: a Friends button on every account and group tile joins a friend with that account or group",
+              "New: joining a friend who is in a private server of one of your own accounts",
+              "New: Auto rejoin add-on starts a game again after a crash (15 s wait, at most 5 tries in 10 minutes)",
+              "Fixed: \"Could not check for updates\" with a certificate error on some PCs"],
     "1.0.8": ["New: after Minimize the button becomes Restore and brings the game windows back",
               "Fixed: Stats chart bars stuck out of the chart on long play days",
               "Fixed: a stray \"Version x.y.z\" line in What's new",
@@ -202,7 +247,7 @@ def migrate_settings(data):
     return data
 
 
-DATA_DIR = migrate_old_data() if not (len(sys.argv) == 4 and sys.argv[1] == "--account") \
+DATA_DIR = migrate_old_data() if not (len(sys.argv) == 4 and sys.argv[1] in ("--account", "--friends", "--privatelink")) \
     else APP_DIR / "data"
 ACCOUNTS = DATA_DIR / "accounts"
 SHARE_LINKS = DATA_DIR / "share_links.json"  # share link code -> place id
@@ -212,7 +257,7 @@ DEFAULTS = {"name": "", "welcome": True, "close_account_window": True,
             "groups": {}, "auto_update": True,
             "last_version": "",
             "layout": "grid", "arrange_after_group": True,
-            "clicker_enabled": False, "clicker_ms": 100,
+            "clicker_enabled": False, "clicker_ms": 100, "autorejoin_enabled": False,
             "clicker_only_roblox": True, "on_close": "ask",
             "order": [], "theme": "aurora",
             "window_names": True, "favourites": [], "skip_version": "",
@@ -369,9 +414,38 @@ def account_window(name, url):
                 pass
 
         web_window.events.loaded += remember_place
-    game = re.fullmatch(r"https://www\.roblox\.com/games/([0-9]+)", url)
+    if share and url.endswith("#friends"):
+        started = []
+
+        def join_private_from_page():
+            # a friend's private server: the share link lands on the game page with the link
+            # code in the address; start it from here, once
+            if started:
+                return
+            try:
+                found = re.search(r"roblox\.com/games/([0-9]+)[^#]*[?&]privateServerLinkCode=([0-9]+)",
+                                  web_window.get_current_url() or "")
+            except Exception:
+                return
+            if not found:
+                return
+            started.append(True)
+            web_window.evaluate_js("""
+                (function () {
+                    var tries = 0, timer = setInterval(function () {
+                        if (window.Roblox && Roblox.GameLauncher) {
+                            clearInterval(timer);
+                            Roblox.GameLauncher.joinPrivateGame(%s, null, '%s');
+                        } else if (++tries > 40) { clearInterval(timer); }
+                    }, 500);
+                })();
+            """ % (found.group(1), found.group(2)))
+
+        web_window.events.loaded += join_private_from_page
+    game = re.fullmatch(r"https://www\.roblox\.com/games/([0-9]+)(?:\?joinInstance=([0-9a-fA-F-]{8,64})|\?joinPrivate=([0-9]{6,40}))?", url)
     if game:
         joined = []
+        instance, private_code = game.group(2), game.group(3)
 
         def join_game():
             # once per window: use the website's own "Play" function
@@ -383,16 +457,190 @@ def account_window(name, url):
                     var proby = 0, timer = setInterval(function () {
                         if (window.Roblox && Roblox.GameLauncher) {
                             clearInterval(timer);
-                            Roblox.GameLauncher.joinMultiplayerGame(%s);
+                            %s;
                         } else if (++proby > 40) {
                             clearInterval(timer);
                         }
                     }, 500);
                 })();
-            """ % game.group(1))
+            """ % (f"Roblox.GameLauncher.joinGameInstance({game.group(1)}, '{instance}')" if instance
+                   else f"Roblox.GameLauncher.joinPrivateGame({game.group(1)}, null, '{private_code}')"
+                   if private_code else f"Roblox.GameLauncher.joinMultiplayerGame({game.group(1)})"))
 
         web_window.events.loaded += join_game
     webview.start(gui="edgechromium", private_mode=False,
+                  storage_path=str(ACCOUNTS / name))
+
+
+FRIENDS_JS = r"""
+(function () {
+    window.__friends = "";
+    var call = function (url, options) {
+        options = options || {};
+        options.credentials = "include";
+        return fetch(url, options);
+    };
+    var presence = function (ids, token) {
+        return call("https://presence.roblox.com/v1/presence/users", {
+            method: "POST", body: JSON.stringify({userIds: ids}),
+            headers: {"Content-Type": "application/json", "x-csrf-token": token}});
+    };
+    (async function () {
+        try {
+            var me = await (await call("https://users.roblox.com/v1/users/authenticated")).json();
+            if (!me || !me.id) { window.__friends = JSON.stringify({error: "login"}); return; }
+            // the friend list and the security token are asked for at the same time
+            var both = await Promise.all([
+                call("https://friends.roblox.com/v1/users/" + me.id + "/friends").then(function (r) { return r.json(); }),
+                presence([me.id], "").then(function (r) { return r.headers.get("x-csrf-token") || ""; })]);
+            var people = {};
+            (both[0].data || []).forEach(function (p) { people[p.id] = p; });
+            var ids = Object.keys(people).map(Number), token = both[1], jobs = [];
+            for (var i = 0; i < ids.length; i += 100) { jobs.push(ids.slice(i, i + 100)); }
+            var found = [];
+            var answers = await Promise.all(jobs.map(function (chunk) {
+                return presence(chunk, token).then(function (r) { return r.json(); });
+            }));
+            answers.forEach(function (data) {
+                (data.userPresences || []).forEach(function (u) {
+                    if (u.userPresenceType === 2 && u.placeId && u.gameId) { found.push(u); }
+                });
+            });
+            var pictures = {}, groups = [];
+            for (var j = 0; j < found.length; j += 100) { groups.push(found.slice(j, j + 100)); }
+            // the friend list may carry no names: ask for the names of the friends in a game
+            var named = await Promise.all(groups.map(function (chunk) {
+                var body = JSON.stringify({userIds: chunk.map(function (u) { return u.userId; }),
+                                           excludeBannedUsers: false});
+                var send = function (t) {
+                    return call("https://users.roblox.com/v1/users", {method: "POST", body: body,
+                        headers: {"Content-Type": "application/json", "x-csrf-token": t}});
+                };
+                return send(token).then(function (r) {
+                    return r.status === 403 ? send(r.headers.get("x-csrf-token") || "") : r;
+                }).then(function (r) { return r.json(); }).catch(function () { return {}; });
+            }));
+            named.forEach(function (d) {
+                (d.data || []).forEach(function (u) {
+                    people[u.id] = {name: u.name, displayName: u.displayName};
+                });
+            });
+            var shots = await Promise.all(groups.map(function (chunk) {
+                var list = chunk.map(function (u) { return u.userId; }).join(",");
+                return call("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" + list +
+                            "&size=75x75&format=Png&isCircular=false").then(function (r) { return r.json(); });
+            }));
+            shots.forEach(function (s) {
+                (s.data || []).forEach(function (t) { pictures[t.targetId] = t.imageUrl; });
+            });
+            window.__friends = JSON.stringify({friends: found.map(function (u) {
+                var p = people[u.userId] || {};
+                return {id: u.userId, name: p.name || "", displayName: p.displayName || p.name || "",
+                        place: u.placeId, game: u.gameId, location: u.lastLocation || "",
+                        avatar: pictures[u.userId] || ""};
+            })});
+        } catch (e) {
+            window.__friends = JSON.stringify({error: "network"});
+        }
+    })();
+})();
+"""
+
+
+def friends_window(name, out_path):
+    """Separate process: a hidden Roblox window with one account's session. It asks Roblox
+    which friends are in a game, writes the answer to a file and closes."""
+    import webview
+
+    web_window = webview.create_window(f"Friends - {name}", "https://www.roblox.com/robots.txt",
+                                       width=400, height=300, hidden=True)
+
+    def worker(window):
+        result = {"error": "network"}
+        try:
+            window.events.loaded.wait(15)
+            window.evaluate_js(FRIENDS_JS)
+            for _ in range(200):
+                time.sleep(0.15)
+                answer = window.evaluate_js("window.__friends || ''")
+                if answer:
+                    result = json.loads(answer)
+                    break
+        except Exception:
+            pass
+        try:
+            Path(out_path).write_text(json.dumps(result), encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    webview.start(worker, web_window, gui="edgechromium", private_mode=False,
+                  storage_path=str(ACCOUNTS / name))
+
+
+PRIVATE_JS = r"""
+(function () {
+    window.__plink = "";
+    var place = %s, game = "%s";
+    var call = function (url) { return fetch(url, {credentials: "include"}).then(function (r) { return r.json(); }); };
+    (async function () {
+        try {
+            var list = await call("https://games.roblox.com/v1/games/" + place + "/private-servers?limit=100");
+            var servers = list.data || [];
+            var item = servers.filter(function (s) { return s.id === game; })[0];
+            if (!item && servers.length === 1) { item = servers[0]; }  // the only private server of this game
+            if (!item || !item.vipServerId) { window.__plink = JSON.stringify({none: 1}); return; }
+            var vip = await call("https://games.roblox.com/v1/vip-servers/" + item.vipServerId);
+            var text = JSON.stringify(vip);
+            var share = /share\?code=([0-9a-fA-F]{32})/.exec(text);
+            var found = /(?:privateServerLinkCode|linkCode)=([0-9]{6,40})/.exec(text);
+            window.__plink = JSON.stringify(share ? {share: share[1]} : found ? {code: found[1]} : {none: 1});
+        } catch (e) {
+            window.__plink = JSON.stringify({none: 1});
+        }
+    })();
+})();
+"""
+
+
+def private_link_window(name, request_path):
+    """Separate process: asks the owner account of a private server for its link code."""
+    import webview
+
+    request = json.loads(Path(request_path).read_text(encoding="utf-8"))
+    place, game = int(request["place"]), str(request["game"])
+    if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", game):
+        return
+    web_window = webview.create_window(f"Private server - {name}",
+                                       "https://www.roblox.com/robots.txt",
+                                       width=400, height=300, hidden=True)
+
+    def worker(window):
+        result = {"none": 1}
+        try:
+            window.events.loaded.wait(15)
+            window.evaluate_js(PRIVATE_JS % (place, game))
+            for _ in range(120):
+                time.sleep(0.15)
+                answer = window.evaluate_js("window.__plink || ''")
+                if answer:
+                    result = json.loads(answer)
+                    break
+        except Exception:
+            pass
+        try:
+            Path(request["out"]).write_text(json.dumps(result), encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    webview.start(worker, web_window, gui="edgechromium", private_mode=False,
                   storage_path=str(ACCOUNTS / name))
 
 
@@ -468,8 +716,10 @@ def open_account(name, url, quiet=False):
     processes[name] = Starting()
     if url.rstrip("/") not in ("https://www.roblox.com/home", "https://www.roblox.com/login"):
         last = settings.setdefault("last_games", {})
-        if last.get(name) != url:
-            last[name] = url
+        remembered = url.split("#friends")[0]
+        remembered = remembered.split("?join")[0]  # a friend's server is not "the game"
+        if last.get(name) != remembered:
+            last[name] = remembered
             save_settings(settings)
     if name not in in_game.values() and not browsing(url):
         pending[name] = time.time()
@@ -753,7 +1003,7 @@ def fade_in(window, ms=160):
     window.after(10, step)
 
 
-FULL_PAGES = ("Settings", "What's new", "Play time", "Stats", "Edit group", "New group",
+FULL_PAGES = ("Settings", "What's new", "Play time", "Stats", "Edit group", "New group", "Friends",
               "Previous version")
 open_pages = []  # pages shown inside the main window, newest last
 page_veil = [None]
@@ -1547,6 +1797,90 @@ def describe_command(command):
             f"place={place.group(1) if place else '-'} len={len(command)}")
 
 
+# ---------- Auto rejoin (add-on): a game that ends by itself is started again
+REJOIN_DELAY = 15        # seconds to wait before the game is started again
+REJOIN_TRIES = 5         # at most this many tries ...
+REJOIN_WINDOW = 600      # ... within this many seconds, per account
+exit_handles = {}        # Roblox process id -> Windows handle (to read the exit code later)
+intentional = set()      # process ids that were closed on purpose from this app
+rejoin_due = {}          # account -> when to start its game again
+rejoin_times = {}        # account -> times of the recent tries
+
+
+def watch_exit(pid):
+    """Keeps a handle to the process, so its exit code can be read after it ended."""
+    if pid in exit_handles or not settings.get("autorejoin_enabled"):
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            exit_handles[pid] = handle
+    except Exception:
+        pass
+
+
+def read_exit_code(pid):
+    """Exit code of an ended process, or None when it cannot be read."""
+    handle = exit_handles.pop(pid, None)
+    if not handle:
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        code = wintypes.DWORD()
+        ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+        k32.CloseHandle(handle)
+        return code.value if ok and code.value != 259 else None  # 259 = still running
+    except Exception:
+        return None
+
+
+def game_ended(pid, account):
+    """A game of this account is gone: plan a rejoin if it ended by itself."""
+    code = read_exit_code(pid)
+    on_purpose = pid in intentional
+    intentional.discard(pid)
+    game_log(f"exit pid={pid} account={account} code={code} on_purpose={on_purpose}")
+    if not settings.get("autorejoin_enabled") or on_purpose:
+        return
+    if code in (None, 0):
+        return  # left the game / closed the window normally: do not come back
+    url = settings.get("last_games", {}).get(account, "")
+    if not url or browsing(url):
+        return  # no game to go back to
+    rejoin_due[account] = time.time() + REJOIN_DELAY
+    status.set(f"{account}: the game ended. Rejoining in {REJOIN_DELAY} s...")
+
+
+def process_rejoin():
+    """Starts the games that are due (called every 1.5 s)."""
+    if not rejoin_due:
+        return
+    now = time.time()
+    for account in [a for a, t in rejoin_due.items() if now >= t]:
+        del rejoin_due[account]
+        if not settings.get("autorejoin_enabled") or account in in_game.values() \
+                or account in pending:
+            continue
+        window = processes.get(account)
+        if window and window.poll() is None:
+            continue  # its window is open: the person is doing something there
+        times = [t for t in rejoin_times.get(account, []) if now - t < REJOIN_WINDOW]
+        if len(times) >= REJOIN_TRIES:
+            rejoin_times[account] = times
+            status.set(f"{account}: auto rejoin stopped after {REJOIN_TRIES} tries in "
+                       f"{REJOIN_WINDOW // 60} minutes.")
+            game_log(f"rejoin gave up account={account}")
+            continue
+        times.append(now)
+        rejoin_times[account] = times
+        url = settings.get("last_games", {}).get(account, "")
+        if url and not browsing(url) and open_account(account, url, quiet=True):
+            status.set(f"{account}: rejoining the game (try {len(times)} of {REJOIN_TRIES})...")
+            game_log(f"rejoin account={account} try={len(times)}")
+
+
 def assign_games():
     """Links newly started Roblox processes to the account that launched them."""
     now = time.time()
@@ -1559,6 +1893,7 @@ def assign_games():
     for p in list(in_game):
         if p not in pids:
             account = in_game.pop(p)
+            game_ended(p, account)
             if account not in in_game.values():
                 recently_lost[account] = now
             started = game_started.pop(p, 0)
@@ -1615,6 +1950,7 @@ def assign_games():
             account = min(pending, key=pending.get)  # oldest launch first
             in_game[p] = account
             game_started[p] = now
+            watch_exit(p)
             del pending[account]
             game_log(f"new pid={p} account={account} (launch order) {describe_command(command)}")
         elif recently_lost and not re.search(r"browsertrackerid", command, re.I):
@@ -1622,6 +1958,7 @@ def assign_games():
             account = max(recently_lost, key=recently_lost.get)
             in_game[p] = account
             game_started[p] = now
+            watch_exit(p)
             del recently_lost[account]
             game_log(f"new pid={p} account={account} (reopened) {describe_command(command)}")
         else:
@@ -1714,6 +2051,7 @@ def refresh_states():
         refresh()  # new avatar pictures
     show_states()
     sync_minimized()
+    process_rejoin()
     root.after(1500, refresh_states)
 
 
@@ -1721,7 +2059,7 @@ def refresh_states():
 sequence = {}  # running group launch
 
 
-def play_group(group_name):
+def play_group(group_name, url_override=None):
     if sequence:
         if sequence["group"] == group_name:
             sequence.clear()
@@ -1733,7 +2071,7 @@ def play_group(group_name):
     group = settings["groups"].get(group_name, {})
     existing = {f.name for f in ACCOUNTS.iterdir() if f.is_dir()}
     accounts = [k for k in group.get("accounts", []) if k in existing]  # the group's own order
-    url = game_url(group.get("game", "") or game_field.get())
+    url = url_override or game_url(group.get("game", "") or game_field.get())
     if not accounts:
         notice("This group is empty", "Edit the group and turn on the accounts you want in it.")
         return
@@ -2628,6 +2966,360 @@ def show_stats():
     o.bind("<Escape>", lambda e: o.destroy())
 
 
+# ---------- Friends in a game: join them with an account or a whole group
+FRIENDS_CACHE = DATA_DIR / "friends_cache"
+friends_state = {"source": None, "status": "idle", "list": [], "message": "", "version": 0,
+                 "token": 0, "loaded": 0}
+
+
+def friends_accounts():
+    """Accounts that have logged in at least once (their Roblox id is known)."""
+    return [k for k in ordered_accounts() if account_profile(k).get("id")]
+
+
+def load_friends(name):
+    """Asks Roblox (in a hidden window of this account) which friends are in a game."""
+    import urllib.request
+    friends_state["token"] += 1
+    token = friends_state["token"]
+    same = friends_state["source"] == name and friends_state["list"]
+    # the same account again: keep showing the list while it is updated
+    friends_state.update(source=name, status="updating" if same else "loading",
+                         list=friends_state["list"] if same else [], message="")
+    friends_state["version"] += 1
+    settings["friends_source"] = name
+
+    def work():
+        def finish(**changes):
+            if friends_state["token"] == token:
+                friends_state.update(changes)
+                friends_state["version"] += 1
+
+        out = DATA_DIR / f"friends_{name}.json"
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, *([] if EXE else [str(Path(__file__).resolve())]),
+                 "--friends", name, str(out)],
+                env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            finish(status="error", message="Could not start the friend list.")
+            return
+        deadline = time.time() + 70
+        while time.time() < deadline and not out.exists():
+            if proc.poll() is not None and not out.exists():
+                break
+            time.sleep(0.1)
+        time.sleep(0.05)
+        try:
+            data = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {"error": "network"}
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        if data.get("error") == "login":
+            finish(status="error", message=f"{name} is not logged in. Open this account once "
+                                           "and log in to Roblox.")
+            return
+        if data.get("error"):
+            finish(status="error", message="Could not load the friends. Check your internet "
+                                           "connection and try again.")
+            return
+        people = []
+        for f in data.get("friends", []):
+            try:
+                person = {"id": int(f["id"]), "place": int(f["place"]), "game": str(f["game"]),
+                          "name": str(f.get("name", ""))[:40],
+                          "display": str(f.get("displayName", ""))[:40],
+                          "location": str(f.get("location", ""))[:60],
+                          "avatar": str(f.get("avatar", ""))}
+            except (KeyError, ValueError, TypeError):
+                continue
+            if not person["display"] and not person["name"]:
+                person["display"] = f"User {person['id']}"  # Roblox gave no name
+            if re.fullmatch(r"[0-9a-fA-F-]{8,64}", person["game"]):
+                people.append(person)
+        people.sort(key=lambda f: (f["display"] or f["name"]).lower())
+        finish(status="ok", list=people, loaded=time.time())
+        FRIENDS_CACHE.mkdir(parents=True, exist_ok=True)
+        for person in people:
+            file_path = FRIENDS_CACHE / f"{person['id']}.png"
+            if file_path.exists() and time.time() - file_path.stat().st_mtime < 3600:
+                continue
+            try:
+                url = person["avatar"]
+                if not re.match(r"https://[a-z0-9.-]+\.rbxcdn\.com/", url or ""):
+                    continue
+                with urllib.request.urlopen(urllib.request.Request(
+                        url, headers={"User-Agent": "MultiRoblox"}), timeout=10) as response:
+                    picture = response.read(2_000_000)
+                if picture.startswith(b"\x89PNG"):
+                    file_path.write_bytes(picture)
+                    finish()
+            except Exception:
+                pass
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def local_account_of(friend):
+    """The account of this app that is this friend, if it is one of ours."""
+    for k in ordered_accounts():
+        if account_profile(k).get("id") == friend["id"]:
+            return k
+    return None
+
+
+def join_friend(friend, target, kind):
+    """Joins the friend's exact server with an account or with every account of a group.
+    If the friend is one of our own accounts, it may be in its private server: that account
+    is asked for the server's link code first, because a private server cannot be joined by
+    the instance id alone."""
+    if kind == "account" and target in in_game.values():
+        notice(f"{target} is already in a game", "Close its game first.")
+        return
+    instance_url = f"https://www.roblox.com/games/{friend['place']}?joinInstance={friend['game']}"
+
+    def go(url):
+        if kind == "group":
+            play_group(target, url_override=url)
+        else:
+            open_account(target, url)
+
+    owner = local_account_of(friend)
+    if not owner or (kind == "account" and owner == target):
+        go(instance_url)
+        return
+    status.set("Checking if this is a private server...")
+
+    def work():
+        request = DATA_DIR / f"private_{owner}.json"
+        out = DATA_DIR / f"private_{owner}_out.json"
+        code = share = None
+        try:
+            for f in (request, out):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            request.write_text(json.dumps({"place": friend["place"], "game": friend["game"],
+                                           "out": str(out)}), encoding="utf-8")
+            proc = subprocess.Popen(
+                [sys.executable, *([] if EXE else [str(Path(__file__).resolve())]),
+                 "--privatelink", owner, str(request)],
+                env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            deadline = time.time() + 40
+            while time.time() < deadline and not out.exists():
+                if proc.poll() is not None and not out.exists():
+                    break
+                time.sleep(0.1)
+            time.sleep(0.05)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            if re.fullmatch(r"[0-9a-fA-F]{32}", str(data.get("share", ""))):
+                share = str(data["share"])  # the new kind of private server link
+            elif re.fullmatch(r"[0-9]{6,40}", str(data.get("code", ""))):
+                code = str(data["code"])
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        for f in (request, out):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        url = (f"https://www.roblox.com/share?code={share}&type=Server#friends" if share
+               else f"https://www.roblox.com/games/{friend['place']}?joinPrivate={code}" if code
+               else instance_url)
+        game_log(f"friend join place={friend['place']} "
+                 f"private_link={'share' if share else 'code' if code else 'no'}")
+        root.after(0, lambda: go(url))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def choose_join(friend):
+    """Small card: pick the account or the group that joins this friend."""
+    sk = root.winfo_fpixels("1i") / 96
+    d = Window(root, bg=BG, padx=int(22 * sk), pady=int(20 * sk))
+    d.title("Join")
+    who = friend["display"] or friend["name"]
+    tk.Label(d, text=f"Join {who}", bg=BG, fg=TEXT, font=("Segoe UI", 15, "bold")).pack(anchor="w")
+    where = friend["location"] or "a game"
+    tk.Label(d, text=f"They are playing {where}. Pick who joins:", bg=BG, fg=MUTED,
+             font=("Segoe UI", 9), wraplength=int(300 * sk), justify="left").pack(
+        anchor="w", pady=(2, 12))
+    busy = set(in_game.values())
+
+    def pick(target, kind):
+        d.destroy()
+        join_friend(friend, target, kind)
+
+    shown = 0
+    for name in ordered_accounts():
+        if name in busy:
+            continue
+        button(d, name, BORDER, lambda n=name: pick(n, "account"), width_px=300,
+               height_px=36).pack(pady=3)
+        shown += 1
+    for group_name, group in settings.get("groups", {}).items():
+        if group.get("accounts"):
+            button(d, f"◈  {group_name}  ({len(group['accounts'])})", ACCENT,
+                   lambda n=group_name: pick(n, "group"), width_px=300, height_px=36).pack(pady=3)
+            shown += 1
+    if not shown:
+        tk.Label(d, text="Every account is already in a game.", bg=BG, fg=FAINT,
+                 font=("Segoe UI", 9)).pack(pady=6)
+    button(d, "Cancel", BG, d.destroy, width_px=300, height_px=32).pack(pady=(8, 0))
+    d.bind("<Escape>", lambda e: d.destroy())
+
+
+def show_friends(join_with=None):
+    """Page with the friends of one account who are in a game right now.
+    join_with = ("account" | "group", name): Join then uses it directly, no question."""
+    sk = root.winfo_fpixels("1i") / 96
+    o = Window(root, bg=BG)
+    o.title("Friends")
+    c = tk.Canvas(o, bg=BG, highlightthickness=0)
+    c.pack(fill="both", expand=True)
+    accounts = friends_accounts()
+    remembered = settings.get("friends_source")
+    if friends_state["source"] not in accounts:
+        friends_state.update(source=None, status="idle", list=[])
+    if accounts and friends_state["status"] == "idle":
+        load_friends(remembered if remembered in accounts else accounts[0])
+    elif accounts and friends_state["status"] in ("ok", "error") \
+            and time.time() - friends_state.get("loaded", 0) > 45:
+        load_friends(friends_state["source"])
+    pictures = []
+    seen = {"version": -1, "width": 0}
+
+    def draw(_e=None):
+        w = c.winfo_width()
+        if w < 100:
+            return
+        top = c.canvasy(0)
+        c.delete("all")
+        pictures.clear()
+        seen.update(version=friends_state["version"], width=w)
+        pad = int(22 * sk)
+        y = int(18 * sk)
+        c.create_text(pad, y, text="Friends in game", anchor="nw", fill=TEXT,
+                      font=("Segoe UI", 16, "bold"))
+        c.create_text(pad, y + int(30 * sk), anchor="nw", fill=MUTED, font=("Segoe UI", 9),
+                      text=("Join with " + ("the group " if join_with[0] == "group" else "")
+                            + join_with[1] + ".") if join_with else
+                      "Friends of the account below who are playing now.")
+        y += int(62 * sk)
+        if not accounts:
+            c.create_text(pad, y, anchor="nw", fill=MUTED, font=("Segoe UI", 10), width=w - 2 * pad,
+                          text="No account has logged in to Roblox yet. Log in to an account "
+                               "first, then its friends show up here.")
+            c.configure(scrollregion=(0, 0, w, y + int(60 * sk)))
+            return
+        # account chips + refresh
+        x, row_h = pad, int(30 * sk)
+        for i, name in enumerate(accounts):
+            chosen = name == friends_state["source"]
+            label = c.create_text(0, 0, text=name, font=("Segoe UI", 9, "bold"), anchor="nw")
+            x1, y1, x2, y2 = c.bbox(label)
+            c.delete(label)
+            chip_w = x2 - x1 + int(26 * sk)
+            if x + chip_w > w - pad:
+                x, y = pad, y + row_h + int(6 * sk)
+            tag = f"src{i}"
+            rounded_rect(c, x, y, x + chip_w, y + row_h, row_h / 2,
+                         fill=ACCENT if chosen else CARD, outline="" if chosen else BORDER, tags=tag)
+            c.create_text(x + chip_w / 2, y + row_h / 2, text=name, fill="white" if chosen else TEXT_2,
+                          font=("Segoe UI", 9, "bold"), tags=tag)
+            c.tag_bind(tag, "<Button-1>", lambda e, n=name: load_friends(n))
+            x += chip_w + int(8 * sk)
+        y += row_h + int(14 * sk)
+        status = friends_state["status"]
+        people = friends_state["list"]
+        head = {"loading": "Loading friends...", "updating": "Updating...",
+                "error": friends_state["message"],
+                "ok": (f"{len(people)} friend" + ("s" if len(people) != 1 else "") + " in a game"
+                       if people else "None of the friends is in a game right now."),
+                "idle": ""}[status]
+        if status == "updating" and people:
+            head = f"{len(people)} in a game  ·  updating..."
+        c.create_text(pad, y, text=head, anchor="nw", fill=RED if status == "error" else FAINT,
+                      font=("Segoe UI", 9), width=w - 2 * pad - int(90 * sk))
+        tag = "refresh"
+        rw, rh = int(80 * sk), int(26 * sk)
+        rounded_rect(c, w - pad - rw, y - int(4 * sk), w - pad, y - int(4 * sk) + rh, rh / 2,
+                     fill=CARD, outline=BORDER, tags=tag)
+        c.create_text(w - pad - rw / 2, y - int(4 * sk) + rh / 2, text="↻  Refresh", fill=TEXT_2,
+                      font=("Segoe UI", 8, "bold"), tags=tag)
+        c.tag_bind(tag, "<Button-1>", lambda e: friends_state["source"] and
+                   load_friends(friends_state["source"]))
+        y += int(34 * sk)
+        for index, person in enumerate(people):
+            rh = int(66 * sk)
+            tag = f"join{index}"
+            rounded_rect(c, pad, y, w - pad, y + rh, int(18 * sk), fill=CARD, outline=BORDER)
+            d = int(44 * sk)
+            picture = cached_picture(FRIENDS_CACHE / f"{person['id']}.png", d)
+            ax, ay = pad + int(14 * sk), y + (rh - d) / 2
+            if picture:
+                pictures.append(picture)
+                c.create_image(ax + d / 2, ay + d / 2, image=picture)
+            else:
+                colour = account_colour(person["name"] or str(person["id"]))
+                c.create_oval(ax, ay, ax + d, ay + d, fill=colour, outline="")
+                c.create_text(ax + d / 2, ay + d / 2, text=(person["display"] or "?")[:1].upper(),
+                              fill="white", font=("Segoe UI", 13, "bold"))
+            tx = ax + d + int(12 * sk)
+            btn_w = int(66 * sk)
+            c.create_text(tx, y + int(14 * sk), anchor="nw", fill=TEXT, font=("Segoe UI", 10, "bold"),
+                          text=person["display"] or person["name"], width=w - tx - pad - btn_w - 20)
+            c.create_text(tx, y + int(35 * sk), anchor="nw", fill=MUTED, font=("Segoe UI", 8),
+                          text=(("@" + person["name"] + "  ·  ") if person["name"] else "")
+                          + (person["location"] or "In a game"),
+                          width=w - tx - pad - btn_w - 20)
+            bx2 = w - pad - int(14 * sk)
+            bh = int(30 * sk)
+            by = y + (rh - bh) / 2
+            rounded_rect(c, bx2 - btn_w, by, bx2, by + bh, bh / 2, fill=GREEN, outline="", tags=tag)
+            c.create_text(bx2 - btn_w / 2, by + bh / 2, text="Join", fill="white",
+                          font=("Segoe UI", 9, "bold"), tags=tag)
+            c.tag_bind(tag, "<Button-1>", lambda e, f=person: (
+                (o.destroy(), join_friend(f, join_with[1], join_with[0])) if join_with
+                else choose_join(f)))
+            y += rh + int(8 * sk)
+        for t in ("refresh", *[f"join{i}" for i in range(len(people))],
+                  *[f"src{i}" for i in range(len(accounts))]):
+            c.tag_bind(t, "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(t, "<Leave>", lambda e: c.configure(cursor=""))
+        c.configure(scrollregion=(0, 0, w, y + int(16 * sk)))
+        c.yview_moveto(top / max(1, y + int(16 * sk)))
+
+    def poll():
+        if not o.winfo_exists():
+            return
+        if friends_state["version"] != seen["version"]:
+            draw()
+        o.after(400, poll)
+
+    c.bind("<Configure>", draw)
+    o.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120, "units"))
+    o.bind("<Escape>", lambda e: o.destroy())
+    poll()
+
+
 # ---------- Favourite games
 def game_name(game):
     """Game name from Roblox's public API (None if unknown)."""
@@ -2877,6 +3569,7 @@ def kill_account(name):
 def close_processes(name, pids, key=None):
     """Asks the group's games to close, then ends the ones still running."""
     key = key or name
+    intentional.update(pids)  # closed from here: no auto rejoin
     closing_groups.add(key)
     show_states()
     status.set(f"Closing {name}...")
@@ -3359,6 +4052,19 @@ class TileStatus:
             self.relayout()
 
 
+def people_glyph(c, cx, cy, sk, tags):
+    """Tiny two-person sign for the round chips on tiles ("join a friend")."""
+    dim = "#9aa0b4"
+    c.create_oval(cx + 0.8 * sk, cy - 6.4 * sk, cx + 5.2 * sk, cy - 2 * sk, fill=dim, outline="",
+                  tags=tags)
+    rounded_rect(c, cx + 0.5 * sk, cy - 0.8 * sk, cx + 7 * sk, cy + 5 * sk, 2.6 * sk, fill=dim,
+                 outline="", tags=tags)
+    c.create_oval(cx - 5.2 * sk, cy - 5.6 * sk, cx - 0.4 * sk, cy - 0.8 * sk, fill="#ffffff",
+                  outline="", tags=tags)
+    rounded_rect(c, cx - 7 * sk, cy + 0.8 * sk, cx + 0.6 * sk, cy + 6 * sk, 2.8 * sk,
+                 fill="#ffffff", outline="", tags=tags)
+
+
 def account_tile(parent, name, index, sk):
     """Account tile: colour band with a soft glow, big round avatar, name and nick, status
     and play-time pills, and a wide Play / Kill button. Text is drawn on the tile itself."""
@@ -3456,6 +4162,10 @@ def account_tile(parent, name, index, sk):
                       tags=("bg", "remove", "remove_bg"))
         c.create_text(x2 - bs / 2, y1 + bs / 2, text="✕", fill="#ffffff",
                       font=("Segoe UI Symbol", 9), tags=("bg", "remove"))
+        x3 = x2 - bs - int(6 * sk)
+        c.create_oval(x3 - bs, y1, x3, y1 + bs, fill=chip, outline=mix(chip, "#ffffff", 0.18),
+                      tags=("bg", "friends", "friends_bg"))
+        people_glyph(c, x3 - bs / 2, y1 + bs / 2, sk, ("bg", "friends"))
         # avatar with a card-coloured ring around it
         c.create_oval(cx - d / 2 - 5, cy - d / 2 - 5, cx + d / 2 + 5, cy + d / 2 + 5,
                       fill=CARD, outline="", tags="bg")
@@ -3485,6 +4195,14 @@ def account_tile(parent, name, index, sk):
                                                c.configure(cursor="fleur")))
     c.tag_bind("remove", "<ButtonRelease-1>", lambda e: (dragging.clear(),
                                                          remove_account(name)))
+    c.tag_bind("friends", "<Enter>", lambda e: ([fade_colour(c, i, GREEN) for i in
+                                                 c.find_withtag("friends_bg")],
+                                                c.configure(cursor="hand2")))
+    c.tag_bind("friends", "<Leave>", lambda e: ([fade_colour(c, i, chip)
+                                                 for i in c.find_withtag("friends_bg")],
+                                                c.configure(cursor="fleur")))
+    c.tag_bind("friends", "<ButtonRelease-1>", lambda e: (dragging.clear(),
+                                                          show_friends(("account", name))))
 
     def inside():
         w = c.winfo_containing(*c.winfo_pointerxy())
@@ -3810,14 +4528,17 @@ def group_tile(parent, name, g, sk):
                      outline=state["base"] if not state["hover"] or state["base"] != BORDER
                      else BORDER_HOVER)
         bs = int(26 * sk)
-        for i, (glyph, tag) in enumerate((("✕", "remove"), ("✎", "edit"))):
+        for i, (glyph, tag) in enumerate((("✕", "remove"), ("✎", "edit"), ("", "friends"))):
             x2 = w - int(10 * sk) - i * (bs + int(6 * sk))
             y1 = int(9 * sk)
             c.create_oval(x2 - bs, y1, x2, y1 + bs, fill=look["chip"],
                           outline=mix(look["chip"], "#ffffff", 0.25),
                           tags=("bg", tag, tag + "_bg"))
-            c.create_text(x2 - bs / 2, y1 + bs / 2, text=glyph, fill="#ffffff",
-                          font=("Segoe UI Symbol", 9), tags=("bg", tag))
+            if glyph:
+                c.create_text(x2 - bs / 2, y1 + bs / 2, text=glyph, fill="#ffffff",
+                              font=("Segoe UI Symbol", 9), tags=("bg", tag))
+            else:
+                people_glyph(c, x2 - bs / 2, y1 + bs / 2, sk, ("bg", tag))
         c.tag_lower("bg")
         ty = cover_h - int(52 * sk)
         for item, (dx, dy) in zip(title_outline, outline_offsets):
@@ -3836,7 +4557,8 @@ def group_tile(parent, name, g, sk):
     c.bind("<Configure>", throttled(c, draw))
     c.pictures = pictures
     for tag, colour, action in (("remove", RED, lambda: remove_group(name)),
-                                ("edit", ACCENT, lambda: edit_group(name))):
+                                ("edit", ACCENT, lambda: edit_group(name)),
+                                ("friends", GREEN, lambda: show_friends(("group", name)))):
         c.tag_bind(tag, "<Enter>", lambda e, t=tag, col=colour: (
             [fade_colour(c, i, col) for i in c.find_withtag(t + "_bg")],
             c.configure(cursor="hand2")))
@@ -3894,6 +4616,17 @@ def set_clicker_enabled(v):
     refresh()
 
 
+def set_autorejoin_enabled(v):
+    settings["autorejoin_enabled"] = v
+    save_settings(settings)
+    if not v:
+        rejoin_due.clear()
+    else:
+        for pid in list(in_game):
+            watch_exit(pid)
+    refresh()
+
+
 # Add-ons: extra tools that can be turned on. A new add-on is one more entry here:
 # its setting (on/off), how it looks, and the panel shown while it is on.
 ADDONS = [
@@ -3904,6 +4637,11 @@ ADDONS = [
      "toggle": lambda v: set_clicker_enabled(v),
      "panel": lambda sk, parent, card_canvas: clicker_controls(sk, parent, card_canvas),
      "panel_height": 60},
+    {"setting": "autorejoin_enabled", "icon": "rejoin", "glyph": "↻", "colour": "GREEN",
+     "title": "Auto rejoin",
+     "text": "Starts a game again after a crash. Leaving the game yourself does not rejoin.",
+     "note": "Waits 15 s, at most 5 tries in 10 minutes.",
+     "toggle": lambda v: set_autorejoin_enabled(v)},
 ]
 
 
@@ -4553,7 +5291,11 @@ def handle_updates():
         if state_name == "none":
             notice("You are up to date", f"{VERSION} is the newest version.")
         else:
-            notice("Could not check for updates", update_info.get("error", ""))
+            reason = update_info.get("error", "")
+            if "CERTIFICATE_VERIFY_FAILED" in reason:
+                reason = ("This PC does not trust the HTTPS certificate of GitHub. Update Windows, "
+                          "check the date and time, or turn off HTTPS scanning in the antivirus.")
+            notice("Could not check for updates", reason)
     elif state_name == "downloading":
         pass  # the card draws the progress by itself
     elif state_name == "ready":
@@ -5998,6 +6740,12 @@ settings_window = None
 if len(sys.argv) == 4 and sys.argv[1] == "--account":
     account_window(sys.argv[2], sys.argv[3])
     sys.exit()
+if len(sys.argv) == 4 and sys.argv[1] == "--friends":
+    friends_window(sys.argv[2], sys.argv[3])
+    sys.exit()
+if len(sys.argv) == 4 and sys.argv[1] == "--privatelink":
+    private_link_window(sys.argv[2], sys.argv[3])
+    sys.exit()
 
 processes = {}
 overlay = None
@@ -6371,6 +7119,26 @@ def icon_picture(kind, size, back, strength=1.0):
             arrow = ((7.5, 4.5), (7.5, 18.5), (11, 15.4), (13.6, 20.6), (16.2, 19.4),
                      (13.7, 14.4), (18.4, 14.2))
             return tile_, 0, cover(polygon(x, y, arrow)) * tile_
+        if kind == "rejoin":  # gradient tile with a circular arrow
+            tile_ = cover(box(x, y, 0.5, 0.5, 23.5, 23.5, 7.5))
+            dx, dy = x - 12, y - 12
+            ring = cover(abs(math.hypot(dx, dy) - 5.6) - 1.25)
+            ang = math.degrees(math.atan2(dy, dx))  # clockwise from the right, y points down
+            gap = max(0.0, min(1.0, (abs(ang + 55) - 24) / 3))  # open piece at the top right
+            theta = math.radians(-79)
+            px, py = 12 + 5.6 * math.cos(theta), 12 + 5.6 * math.sin(theta)
+            nx, ny, tx, ty = math.cos(theta), math.sin(theta), -math.sin(theta), math.cos(theta)
+            head = ((px + 3.3 * nx - 0.9 * tx, py + 3.3 * ny - 0.9 * ty),
+                    (px - 3.3 * nx - 0.9 * tx, py - 3.3 * ny - 0.9 * ty),
+                    (px + 3.0 * tx, py + 3.0 * ty))
+            white = max(ring * gap, cover(polygon(x, y, head)))
+            return tile_, 0, white * tile_
+        if kind == "friends":  # two people
+            head1 = cover(math.hypot(x - 9, y - 8) - 3.6)
+            body1 = cover(box(x, y, 2.5, 13.2, 15.5, 22, 5.6))
+            head2 = cover(math.hypot(x - 17, y - 8.8) - 3.0)
+            body2 = cover(box(x, y, 12.5, 14, 22.5, 22, 4.6))
+            return max(head1, body1), max(head2, body2), 0
         if kind == "settings":
             dx, dy = x - 12, y - 12
             r = math.hypot(dx, dy)
@@ -6460,9 +7228,10 @@ def inside(widget):
 
 arrange_btn = footer_button("arrange", "Arrange", layout_menu)
 minimize_btn = footer_button("minimize", "Minimize", lambda e: minimize_games())
+friends_btn = footer_button("friends", "Friends", lambda e: show_friends())
 stats_btn = footer_button("stats", "Stats", lambda e: show_stats())
 settings_btn = footer_button("settings", "Settings", lambda e: open_settings())
-for _i, _b in enumerate((arrange_btn, minimize_btn, stats_btn, settings_btn)):
+for _i, _b in enumerate((arrange_btn, minimize_btn, friends_btn, stats_btn, settings_btn)):
     footer.grid_columnconfigure(_i, weight=1, uniform="tabs")
     _b.grid(row=0, column=_i, sticky="nsew", padx=4, pady=4)
 

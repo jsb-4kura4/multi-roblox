@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 echo Installing PyInstaller and pywebview...
-py -m pip install pyinstaller pywebview==6.2.1
+py -m pip install pyinstaller pywebview==6.2.1 certifi
 if errorlevel 1 goto failed
 echo Building MultiRoblox (folder build)...
 if exist dist rmdir /s /q dist

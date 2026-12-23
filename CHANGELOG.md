@@ -2,6 +2,14 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.9
+
+- New: Friends page lists the friends who are in a game, with a Join button for an account or a whole group
+- New: a Friends button on every account and group tile joins a friend with that account or group
+- New: joining a friend who is in a private server of one of your own accounts
+- New: Auto rejoin add-on starts a game again after a crash (15 s wait, at most 5 tries in 10 minutes)
+- Fixed: "Could not check for updates" with a certificate error on some PCs
+
 ## 1.0.8
 
 - New: after Minimize the button becomes Restore and brings the game windows back
