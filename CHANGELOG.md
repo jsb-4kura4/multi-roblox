@@ -2,6 +2,12 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.10
+
+- Look: new account tiles with a tinted card, bigger avatar and name, and a coloured @username
+- Look: short messages (like "You are up to date") are a small note at the bottom, without the dark cover
+- Faster: less work in the background while the window is minimized
+
 ## 1.0.9
 
 - New: Friends page lists the friends who are in a game, with a Join button for an account or a whole group

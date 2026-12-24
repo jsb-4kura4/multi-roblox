@@ -100,11 +100,14 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.9"
+VERSION = "1.0.10"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.10": ["Look: new account tiles with a tinted card, bigger avatar and name, and a coloured @username",
+               "Look: short messages (like \"You are up to date\") are a small note at the bottom, without the dark cover",
+               "Faster: less work in the background while the window is minimized"],
     "1.0.9": ["New: Friends page lists the friends who are in a game, with a Join button for an account or a whole group",
               "New: a Friends button on every account and group tile joins a friend with that account or group",
               "New: joining a friend who is in a private server of one of your own accounts",
@@ -1089,7 +1092,10 @@ class Window(tk.Frame):
     (confirmations, Add account, ...) show as a card in the middle. It understands the
     few window commands the rest of the program uses (title, geometry, protocol, ...)."""
 
-    def __init__(self, master=None, bg=None, padx=0, pady=0, **kwargs):
+    def __init__(self, master=None, bg=None, padx=0, pady=0, floating=False, **kwargs):
+        self.glow = None  # colour of the soft light at the top of a floating card
+        self.floating = floating  # small message: just the card, no dark cover over the app
+        self.shell = None
         self.backdrop = tk.Frame(root, bg=BG)
         super().__init__(root, bg=bg or BG, padx=padx, pady=pady, **kwargs)
         self.kind = "card"
@@ -1136,6 +1142,8 @@ class Window(tk.Frame):
         return super().bind(sequence, func, add)
 
     def lift(self, *args):
+        if self.floating:
+            return
         if self.backdrop.winfo_exists():
             self.backdrop.lift()
         super().lift()
@@ -1149,6 +1157,16 @@ class Window(tk.Frame):
     def destroy(self):
         if self in open_pages:
             open_pages.remove(self)
+        if self.floating:
+            self.shown = False
+            for w in (self.shell, self.backdrop):
+                try:
+                    if w is not None:
+                        w.destroy()
+                except tk.TclError:
+                    pass
+            tk.Frame.destroy(self)
+            return
         if self.shown:
             def gone():
                 try:
@@ -1171,6 +1189,9 @@ class Window(tk.Frame):
             return
         self.shown = True
         sk = root.winfo_fpixels("1i") / 96
+        if self.floating:
+            self._show_floating(sk)
+            return
 
         def place():
             if not self.winfo_exists():
@@ -1223,6 +1244,42 @@ class Window(tk.Frame):
         veil_transition(place)
 
 
+def _show_floating(self, sk):
+    """Only the rounded card over the app: no dark cover, no fade."""
+    inset, radius, pad = int(4 * sk), int(16 * sk), 2
+    shell = tk.Canvas(root, bg=BG, highlightthickness=0)
+    self.shell = shell
+    self.configure(highlightthickness=0)
+
+    def fit(_e=None):
+        if not self.winfo_exists() or not shell.winfo_exists():
+            return
+        w = self.winfo_reqwidth() + 2 * inset + 2 * pad
+        h = self.winfo_reqheight() + 2 * inset + 2 * pad
+        if (int(shell["width"]), int(shell["height"])) != (w, h) or not shell.find_all():
+            shell.configure(width=w, height=h)
+            shell.delete("all")
+            rounded_rect(shell, pad, pad, w - pad, h - pad, radius, fill=self["bg"],
+                         outline=BORDER_HOVER, width=1)
+
+    fit()
+    shell.place(relx=0.5, rely=0.9, anchor="s")
+    self.place(in_=shell, x=inset + pad, y=inset + pad)
+    self.bind("<Configure>", fit, add="+")
+    def raise_card():
+        try:
+            self.tk.call("raise", shell._w)
+            self.tk.call("raise", self._w, shell._w)  # the card sits right above its frame
+        except tk.TclError:
+            pass
+
+    raise_card()
+    self.after(30, raise_card)
+
+
+Window._show_floating = _show_floating
+
+
 def page_key(event, sequence):
     """Escape / Enter go to the newest page."""
     if sequence == "<Return>" and isinstance(event.widget, (tk.Entry, tk.Text)):
@@ -1245,8 +1302,19 @@ def page_key(event, sequence):
 ring_pulse = {}  # account -> base colour of its avatar ring (In game / Launching)
 
 
+def ui_visible():
+    """False while the window is minimized or hidden: nobody sees the drawing then."""
+    try:
+        return root.state() != "iconic" and bool(root.winfo_viewable())
+    except tk.TclError:
+        return True
+
+
 def pulse_loop():
     """Gentle breathing of the avatar rings of accounts that are playing or launching."""
+    if not ring_pulse or not ui_visible():
+        root.after(400, pulse_loop)  # nothing to animate: wake up rarely
+        return
     t = time.time()
     for name, colour in list(ring_pulse.items()):
         entry = states.get(name)
@@ -1259,7 +1327,7 @@ def pulse_loop():
             avatar.itemconfigure(ring_id, outline=mix(mix(CARD, colour, 0.35), colour, k))
         except tk.TclError:
             pass
-    root.after(50, pulse_loop)
+    root.after(60, pulse_loop)
 
 
 def account_launch_state(name):
@@ -2049,10 +2117,12 @@ def refresh_states():
     if avatars["changed"] and not dragging:
         avatars["changed"] = False
         refresh()  # new avatar pictures
-    show_states()
+    visible = ui_visible()
+    if visible:
+        show_states()
     sync_minimized()
     process_rejoin()
-    root.after(1500, refresh_states)
+    root.after(1500 if visible else 3000, refresh_states)
 
 
 # ---------- Groups: launch several accounts one after another
@@ -3625,16 +3695,46 @@ def close_processes(name, pids, key=None):
     root.after(100, lambda: (threading.Thread(target=finish_off, daemon=True).start(), done()))
 
 
-def confirm(title_text, txt, button_text, action, colour=None, cancel="Cancel"):
-    """Question card inside the app. action() runs after a yes. cancel=None: only one button."""
+def confirm(title_text, txt, button_text, action, colour=None, cancel="Cancel", icon=None):
+    """Question card inside the app. action() runs after a yes. cancel=None: only one button.
+    icon=(symbol, colour): a short message, shown as a small toast: icon, text and OK."""
     sk = root.winfo_fpixels("1i") / 96
+    if icon:
+        d = Window(root, bg=CARD, padx=int(16 * sk), pady=int(12 * sk), floating=True)
+        d.title("Multi Roblox")
+        size = int(38 * sk)
+        badge = tk.Canvas(d, width=size, height=size, bg=CARD, highlightthickness=0)
+        badge.create_oval(1, 1, size - 1, size - 1, fill=mix(CARD, icon[1], 0.22), outline="")
+        badge.create_text(size / 2, size / 2, text=icon[0], fill=icon[1],
+                          font=("Segoe UI Symbol", 13, "bold"))
+        badge.pack(side="left", padx=(0, int(12 * sk)))
+
+        def yes(_e=None):
+            d.destroy()
+            if action:
+                action()
+
+        button(d, button_text, BORDER, yes, width_px=int(60 * sk), height_px=int(32 * sk),
+               round_=int(16 * sk)).pack(side="right", padx=(int(14 * sk), 0))
+        words = tk.Frame(d, bg=CARD)
+        words.pack(side="left")
+        tk.Label(words, text=title_text, bg=CARD, fg=TEXT, font=("Segoe UI", 11, "bold"),
+                 justify="left", anchor="w").pack(anchor="w")
+        if txt:
+            tk.Label(words, text=txt, bg=CARD, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                     wraplength=int(250 * sk)).pack(anchor="w")
+        d.bind("<Return>", yes)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.focus_set()
+        return
     d = Window(root, bg=BG, padx=int(26 * sk), pady=int(22 * sk))
     d.title("Multi Roblox")
-    tk.Label(d, text=title_text, bg=BG, fg=TEXT, font=("Segoe UI", 14, "bold"), justify="left",
-             wraplength=int(340 * sk)).pack(anchor="w")
-    if txt:
-        tk.Label(d, text=txt, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
-                 wraplength=int(340 * sk)).pack(anchor="w", pady=(4, 0))
+    if True:
+        tk.Label(d, text=title_text, bg=BG, fg=TEXT, font=("Segoe UI", 14, "bold"),
+                 justify="left", wraplength=int(340 * sk)).pack(anchor="w")
+        if txt:
+            tk.Label(d, text=txt, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left",
+                     wraplength=int(340 * sk)).pack(anchor="w", pady=(4, 0))
     row_frame = tk.Frame(d, bg=BG)
     row_frame.pack(fill="x", pady=(18, 0))
 
@@ -3655,9 +3755,10 @@ def confirm(title_text, txt, button_text, action, colour=None, cancel="Cancel"):
     d.focus_set()
 
 
-def notice(title_text, txt=""):
+def notice(title_text, txt="", icon=None):
     """Message card inside the app with an OK button."""
-    confirm(title_text, txt, "OK", None, colour=ACCENT, cancel=None)
+    confirm(title_text, txt, "OK", None, colour=ACCENT, cancel=None,
+            icon=icon or ("i", ACCENT))
 
 
 def startup_box(title_text, txt, yes="OK", no=None):
@@ -4069,23 +4170,25 @@ def account_tile(parent, name, index, sk):
     """Account tile: colour band with a soft glow, big round avatar, name and nick, status
     and play-time pills, and a wide Play / Kill button. Text is drawn on the tile itself."""
     colour = AVATAR_COLOURS[sum(map(ord, name)) % len(AVATAR_COLOURS)]
-    h = int(248 * sk)
-    band_h = int(78 * sk)
-    d = int(78 * sk)  # avatar
+    h = int(280 * sk)
+    band_h = int(92 * sk)
+    d = int(86 * sk)  # avatar
     rr = int(15 * sk)
     c = tk.Canvas(parent, height=h, bg=BG, highlightthickness=0, cursor="fleur")
     state = {"base": BORDER, "hover": False}
-    band_top = mix(CARD, colour, 0.62)
+    body = mix(CARD, colour, 0.09)
+    band_top = mix(body, colour, 0.8)
     chip = mix("#000000", BG, 0.55)
-    shown_name = name if len(name) <= 14 else name[:13] + "…"
+    shown_name = name if len(name) <= 13 else name[:12] + "…"
     nick = account_profile(name).get("name", "")
     if nick:  # always the real Roblox username, also when it equals the account's name
-        nick_txt, nick_fg = "@" + (nick if len(nick) <= 18 else nick[:17] + "…"), TEXT_2
+        nick_txt, nick_fg = "@" + (nick if len(nick) <= 18 else nick[:17] + "…"), \
+            mix(colour, "#ffffff", 0.6)
     else:
         nick_txt, nick_fg = "Not played yet", MUTED
-    name_id = c.create_text(0, 0, text=shown_name, fill=TEXT, font=("Segoe UI", 13, "bold"))
-    nick_id = c.create_text(0, 0, text=nick_txt, fill=nick_fg, font=("Segoe UI", 9))
-    play_holder = tk.Frame(c, bg=CARD)
+    name_id = c.create_text(0, 0, text=shown_name, fill=TEXT, font=("Segoe UI", 15, "bold"))
+    nick_id = c.create_text(0, 0, text=nick_txt, fill=nick_fg, font=("Segoe UI", 9, "bold"))
+    play_holder = tk.Frame(c, bg=body)
     mode = {"now": "play", "width": 0}
     looks = {"play": ("▶  Play", GREEN), "kill": ("⏻  Kill", RED), "closing": ("Closing...", BORDER)}
 
@@ -4136,38 +4239,43 @@ def account_tile(parent, name, index, sk):
             return
         geo["w"] = w
         c.delete("bg")
-        rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=CARD, outline="", tags="bg")
+        rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill=body, outline="", tags="bg")
         # colour band that fades into the card, following the rounded top corners
         for y in range(1, band_h + int(20 * sk), 3):
             t = y / (band_h + 20 * sk)
             inset = rr - math.sqrt(max(0, rr * rr - (rr - y) ** 2)) if y < rr else 0
             c.create_line(1 + inset, y, w - 1 - inset, y, width=3, tags="bg",
-                          fill=mix(band_top, CARD, t ** 1.4))
+                          fill=mix(band_top, body, t ** 1.3))
         cx, cy = w / 2, band_h
         geo["cx"], geo["cy"] = cx, cy
         rounded_rect(c, 1, 1, w - 1, h - 1, rr, fill="", tags=("bg", "outline"),
                      outline=ACCENT if state["base"] == ACCENT else
-                     (BORDER_HOVER if state["hover"] else state["base"]))
+                     (colour if state["hover"] else
+                      (mix(BORDER, colour, 0.35) if state["base"] == BORDER else state["base"])))
         # number pill and remove button
         nf = ("Segoe UI", 8, "bold")
         nw = int(c.tk.call("font", "measure", nf, f"#{index}")) + int(14 * sk)
         bs = int(24 * sk)
         y1 = int(9 * sk)
-        rounded_rect(c, int(10 * sk), y1, int(10 * sk) + nw, y1 + bs, bs / 2, fill=chip,
-                     outline=mix(chip, "#ffffff", 0.18), tags="bg")
+        rounded_rect(c, int(10 * sk), y1, int(10 * sk) + nw, y1 + bs, bs / 2,
+                     fill=mix("#000000", colour, 0.4), outline=mix(colour, "#ffffff", 0.35),
+                     tags="bg")
         c.create_text(int(10 * sk) + nw / 2, y1 + bs / 2, text=f"#{index}", fill="#ffffff",
                       font=nf, tags="bg")
         x2 = w - int(10 * sk)
+        hide = "normal"
         c.create_oval(x2 - bs, y1, x2, y1 + bs, fill=chip, outline=mix(chip, "#ffffff", 0.18),
-                      tags=("bg", "remove", "remove_bg"))
+                      tags=("bg", "remove", "remove_bg", "on_hover"), state=hide)
         c.create_text(x2 - bs / 2, y1 + bs / 2, text="✕", fill="#ffffff",
-                      font=("Segoe UI Symbol", 9), tags=("bg", "remove"))
+                      font=("Segoe UI Symbol", 9), tags=("bg", "remove", "on_hover"), state=hide)
         x3 = x2 - bs - int(6 * sk)
         c.create_oval(x3 - bs, y1, x3, y1 + bs, fill=chip, outline=mix(chip, "#ffffff", 0.18),
                       tags=("bg", "friends", "friends_bg"))
         people_glyph(c, x3 - bs / 2, y1 + bs / 2, sk, ("bg", "friends"))
-        # avatar with a card-coloured ring around it
-        c.create_oval(cx - d / 2 - 5, cy - d / 2 - 5, cx + d / 2 + 5, cy + d / 2 + 5,
+        rg = d / 2 + 9 * sk
+        c.create_oval(cx - rg, cy - rg, cx + rg, cy + rg, outline=mix(colour, "#ffffff", 0.3),
+                      width=2, tags="bg")
+        c.create_oval(cx - d / 2 - 6, cy - d / 2 - 6, cx + d / 2 + 6, cy + d / 2 + 6,
                       fill=CARD, outline="", tags="bg")
         c.create_oval(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2, outline="", tags="bg",
                       fill=mix(CARD, colour, 0.35) if image else colour)
@@ -4178,8 +4286,17 @@ def account_tile(parent, name, index, sk):
                           font=("Segoe UI", 24, "bold"), tags="bg")
         c.coords(ring_id, cx - d / 2 - 2.5, cy - d / 2 - 2.5, cx + d / 2 + 2.5, cy + d / 2 + 2.5)
         c.tag_lower("bg")
-        c.coords(name_id, cx, cy + d / 2 + int(18 * sk))
-        c.coords(nick_id, cx, cy + d / 2 + int(38 * sk))
+        c.coords(name_id, cx, cy + d / 2 + int(20 * sk))
+        ny = cy + d / 2 + int(44 * sk)
+        pw = int(c.tk.call("font", "measure", ("Segoe UI", 9, "bold"), nick_txt)) + int(20 * sk)
+        rounded_rect(c, cx - pw / 2, ny - int(10 * sk), cx + pw / 2, ny + int(10 * sk),
+                     int(10 * sk), fill=mix(body, colour, 0.28),
+                     outline="", tags="bg")
+        c.coords(nick_id, cx, ny)
+        c.tag_lower("bg")
+        c.tag_raise(ring_id)
+        c.tag_raise(name_id)
+        c.tag_raise(nick_id)
         layout_pills()
         c.coords(play_id, cx, h - int(12 * sk))
         mode["width"] = w - int(28 * sk)
@@ -4216,6 +4333,7 @@ def account_tile(parent, name, index, sk):
         on = inside()
         if on != state["hover"]:
             state["hover"] = on
+            c.itemconfigure("on_hover", state="normal" if on else "hidden")
             for item in c.find_withtag("outline"):
                 fade_colour(c, item, ACCENT if state["base"] == ACCENT else
                             (BORDER_HOVER if on else state["base"]), "outline")
@@ -5289,13 +5407,13 @@ def handle_updates():
                        "Go back to the main screen and press Update.")
     elif state_name in ("none", "error") and update_info.pop("manual", False):
         if state_name == "none":
-            notice("You are up to date", f"{VERSION} is the newest version.")
+            notice("You are up to date", f"{VERSION} is the newest version.", icon=("✓", GREEN))
         else:
             reason = update_info.get("error", "")
             if "CERTIFICATE_VERIFY_FAILED" in reason:
                 reason = ("This PC does not trust the HTTPS certificate of GitHub. Update Windows, "
                           "check the date and time, or turn off HTTPS scanning in the antivirus.")
-            notice("Could not check for updates", reason)
+            notice("Could not check for updates", reason, icon=("!", RED))
     elif state_name == "downloading":
         pass  # the card draws the progress by itself
     elif state_name == "ready":
@@ -6094,8 +6212,9 @@ def show_clicker():
 
 
 def clicker_loop():
-    show_clicker()
-    root.after(250, clicker_loop)
+    if ui_visible():
+        show_clicker()
+    root.after(250 if clicker["on"] else 700, clicker_loop)
 
 
 def clicker_settings():
@@ -6386,8 +6505,9 @@ def close_games_and_quit(running_games):
 def refresh_info():
     helpers = {p for p in foreign if p not in in_game} - set(foreign_with_window)
     running = [g for g in games["list"] if g[0] not in helpers]
-    draw_header_info(len(running), sum(b for _, b in running) / 2 ** 30)
-    root.after(2000, refresh_info)
+    if ui_visible():
+        draw_header_info(len(running), sum(b for _, b in running) / 2 ** 30)
+    root.after(2000 if ui_visible() else 5000, refresh_info)
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
