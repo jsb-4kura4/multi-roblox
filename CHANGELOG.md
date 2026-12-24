@@ -6,7 +6,7 @@ All notable changes to Multi Roblox.
 
 - Look: new account tiles with a tinted card, bigger avatar and name, and a coloured @username
 - Look: short messages (like "You are up to date") are a small note at the bottom, without the dark cover
-- Faster: less work in the background while the window is minimized
+- Fixed: higher CPU use of the app in the background while the window is minimized
 
 ## 1.0.9
 
