@@ -100,7 +100,7 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.11"
+VERSION = "1.0.12"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 # Updates are signed by the author: the public key checks the signature that publish_update.bat
 # puts in the release notes. Filled in by tools.py keygen (the private key never leaves the
@@ -110,6 +110,11 @@ SIGNED_FROM = "1.0.11"
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.12": ["Fixed: starting a game from the website in an account's window opened the page in your normal browser, so the game started with the wrong account and kicked the other one (error 276)",
+               "Fixed: Main + others: the side games could spill onto the second monitor or under the taskbar (game windows have a minimum size); they now stay inside the screen",
+               "New: the header shows the RAM and CPU use of the running games",
+               "Fixed: restarting the app (an update, say) while a group was playing counted the time for the single accounts instead of the group",
+               "Look: Play time shows the group's game icon"],
     "1.0.11": ["Important: security. Updates are signed by the author and the app refuses an unsigned one; the account login window only shows Roblox pages, other links open in your browser",
                "New: Play time has a \"Played with\" list; a group is one entry, from its first game until its last one closes",
                "Fixed: Play time counted every account separately, so 3 accounts in a group showed 3 times the hours; now the real time is counted once",
@@ -352,9 +357,9 @@ def start_game(root, event_args, name=None):
 
 
 # Sites an account window may show. Roblox itself, its picture servers and the human check
-# (Arkose); Google / Apple only for "sign in with ...". Anything else is not opened in the
+# (Arkose); ro.blox.com is the link Roblox itself uses to start a game; Google / Apple only for "sign in with ...". Anything else is not opened in the
 # window that holds the account's login.
-WINDOW_SITES = ("roblox.com", "rbxcdn.com", "robloxlabs.com", "arkoselabs.com",
+WINDOW_SITES = ("roblox.com", "ro.blox.com", "rbxcdn.com", "robloxlabs.com", "arkoselabs.com",
                 "funcaptcha.com", "google.com", "gstatic.com", "apple.com")
 
 
@@ -368,6 +373,12 @@ def site_allowed(address):
     host = (parts.hostname or "").lower()
     return parts.scheme in ("https", "http") and any(host == d or host.endswith("." + d)
                                            for d in WINDOW_SITES)
+
+
+def opens_in_browser(address):
+    """A link the person clicked that leaves Roblox goes to the normal browser, but never one
+    that starts a Roblox game: the browser has another login and would kick this account."""
+    return address.lower().startswith("https://") and "roblox" not in address.lower()
 
 
 def account_window(name, url):
@@ -389,7 +400,7 @@ def account_window(name, url):
                         # game launch needs them
                         if str(e.Uri).lower().startswith("http") and not site_allowed(str(e.Uri)):
                             e.Cancel = True
-                            if e.IsUserInitiated and str(e.Uri).lower().startswith("https://"):
+                            if e.IsUserInitiated and opens_in_browser(str(e.Uri)):
                                 webbrowser.open(str(e.Uri))  # a link the person clicked
 
                     def new_window(_s, e):
@@ -397,7 +408,7 @@ def account_window(name, url):
                         target = str(e.Uri)
                         if site_allowed(target):
                             _s.Navigate(target)
-                        elif e.IsUserInitiated and target.lower().startswith("https://"):
+                        elif e.IsUserInitiated and opens_in_browser(target):
                             webbrowser.open(target)
 
                     sender.CoreWebView2.NavigationStarting += guard
@@ -770,6 +781,10 @@ def open_account(name, url, quiet=False, group=None):
         return False
     processes[name] = Starting()
     launched_by[name] = group
+    try:
+        save_stats()
+    except Exception:
+        pass
     if url.rstrip("/") not in ("https://www.roblox.com/home", "https://www.roblox.com/login"):
         last = settings.setdefault("last_games", {})
         remembered = url.split("#friends")[0]
@@ -2547,7 +2562,7 @@ def fit_picture(image, size, cover=False):
     if w <= size + 1:
         return image  # never blown up: that would look blocky
     best = None
-    for b in range(1, 13):
+    for b in range(1, 25):  # 512 px icons must shrink to about 36 px: more than 12x
         for a in range(1, 5):
             out = w * a / b
             if out >= w:
@@ -2886,6 +2901,9 @@ timing = {"last": time.monotonic(), "saved": time.monotonic()}
 
 
 def save_stats():
+    # which group started each running game: kept, so a restart of this app (an update, say)
+    # does not turn a group's play time into play time of the single accounts
+    stats["launched_by"] = {a: g for a, g in launched_by.items() if g}
     days = stats["days"]
     for old in sorted(days)[:-60]:  # keep the last 60 days
         del days[old]
@@ -2901,6 +2919,11 @@ def save_stats():
 
 def count_time():
     now = time.monotonic()
+    if not timing.get("restored"):
+        timing["restored"] = True
+        for account, group in stats.get("launched_by", {}).items():
+            if isinstance(group, str) and account not in launched_by:
+                launched_by[account] = group
     dt = min(now - timing["last"], 10)  # a sleeping PC does not count
     timing["last"] = now
     today = stats["days"].setdefault(time.strftime("%Y-%m-%d"), {})
@@ -3111,9 +3134,15 @@ def show_stats():
             ax, ay = pad + int(14 * sk), y + rh / 2
             colour = account_colour(k)
             is_group = k.startswith("group:")
-            picture = None if is_group else small_avatar(k, d_ - 2)
-            c.create_oval(ax, ay - d_ / 2, ax + d_, ay + d_ / 2, outline="",
-                          fill=mix(CARD, colour, 0.35) if picture else colour)
+            group_icon = (group_game_icon(settings["groups"].get(k[6:], {}).get("game", ""), d_)
+                          if is_group else None)
+            picture = group_icon or (None if is_group else small_avatar(k, d_ - 2))
+            if group_icon:  # the group's game icon, like on its tile
+                rounded_rect(c, ax, ay - d_ / 2, ax + d_, ay + d_ / 2, int(d_ * 0.3),
+                             fill=mix(CARD, colour, 0.35), outline="")
+            else:
+                c.create_oval(ax, ay - d_ / 2, ax + d_, ay + d_ / 2, outline="",
+                              fill=mix(CARD, colour, 0.35) if picture else colour)
             if picture:
                 c.create_image(ax + d_ / 2, ay, image=picture)
                 c.images.append(picture)
@@ -3123,8 +3152,12 @@ def show_stats():
                 c.create_text(ax + d_ / 2, ay, text=k[0].upper(), fill="white",
                               font=("Segoe UI", 11, "bold"))
             if source_playing(k):
-                c.create_oval(ax - 2, ay - d_ / 2 - 2, ax + d_ + 2, ay + d_ / 2 + 2,
-                              outline=GREEN, width=2)
+                if group_icon:
+                    rounded_rect(c, ax - 2, ay - d_ / 2 - 2, ax + d_ + 2, ay + d_ / 2 + 2,
+                                 int(d_ * 0.3) + 2, fill="", outline=GREEN, width=2)
+                else:
+                    c.create_oval(ax - 2, ay - d_ / 2 - 2, ax + d_ + 2, ay + d_ / 2 + 2,
+                                  outline=GREEN, width=2)
             nx = ax + d_ + int(12 * sk)
             c.create_text(nx, ay - int(10 * sk), text=source_label(k), anchor="w", fill=TEXT,
                           font=("Segoe UI", 10, "bold"))
@@ -6162,6 +6195,27 @@ def game_windows(pids=None, order_list=None):
     return [h for _, _, h in sorted(found)]
 
 
+def main_layout_rects(n, area):
+    """Boxes (x, y, w, h) for "Main + others" on one monitor: the first game big on the left,
+    the others stacked on the right. Roblox windows cannot be made very small, so the right
+    side is at least about 830 px wide on a big screen."""
+    x0, y0, W, H = area
+    wm = W * 3 // 5
+    if W >= 1500:
+        wm = min(wm, W - 830)
+    boxes = [(x0, y0, wm, H)]
+    ow, oh = W - wm, H
+    rest = n - 1
+    cols = 1 if rest <= 3 else 2
+    rows_r = math.ceil(rest / cols)
+    for j in range(rest):
+        k, w_ = j % cols, j // cols
+        w = ow // cols
+        h = oh * (w_ + 1) // rows_r - oh * w_ // rows_r
+        boxes.append((x0 + wm + k * w, y0 + oh * w_ // rows_r, w, h))
+    return boxes
+
+
 def arrange_games(layout=None, order_list=None, remember_layout=True):
     layout = layout or settings["layout"]
     if remember_layout and layout != settings["layout"]:
@@ -6196,22 +6250,13 @@ def arrange_games(layout=None, order_list=None, remember_layout=True):
             order = 2 if n <= 6 else math.ceil(math.sqrt(n))
             order = min(order, n)
             rows = math.ceil(n / order)
+        main_boxes = (main_layout_rects(n, (x0, y0, W, H))
+                      if layout == "main" and n > 1 else [])
         for i, hwnd in enumerate(windows_list):
             u32.ShowWindow(hwnd, 9)  # SW_RESTORE
             if layout == "main" and n > 1:
                 # first account (your order) big on the left, the others on the right
-                wm = W * 3 // 5
-                if i == 0:
-                    x, y, w, h = x0, y0, wm, H
-                else:
-                    rest = n - 1
-                    cols = 1 if rest <= 3 else 2
-                    rows_r = math.ceil(rest / cols)
-                    j = i - 1
-                    k, w_ = j % cols, j // cols
-                    w = (W - wm) // cols
-                    h = H * (w_ + 1) // rows_r - H * w_ // rows_r
-                    x, y = x0 + wm + k * w, y0 + H * w_ // rows_r
+                x, y, w, h = main_boxes[i]
             elif layout == "cascade":
                 step = 40
                 w, h = int(W * 0.6), int(H * 0.6)
@@ -6230,6 +6275,25 @@ def arrange_games(layout=None, order_list=None, remember_layout=True):
                 pad_r, d = window_rect.right - box.right, window_rect.bottom - box.bottom
                 x, y, w, h = x - l, y - t, w + l + pad_r, h + t + d
             u32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004 | 0x0040)  # NOZORDER | SHOWWINDOW
+            # Roblox keeps a minimum size, so a window can come out bigger than its box and spill
+            # onto the next monitor or under the taskbar: push it back inside the work area
+            time.sleep(0.06)
+            now_rect, seen = wintypes.RECT(), wintypes.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(now_rect))
+            if dwm.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(seen), ctypes.sizeof(seen)) != 0:
+                seen = now_rect
+            dx = dy = 0
+            if seen.right > x0 + W:
+                dx = x0 + W - seen.right
+            if seen.left + dx < x0:
+                dx = x0 - seen.left
+            if seen.bottom > y0 + H:
+                dy = y0 + H - seen.bottom
+            if seen.top + dy < y0:
+                dy = y0 - seen.top
+            if dx or dy:
+                u32.SetWindowPos(hwnd, 0, now_rect.left + dx, now_rect.top + dy, 0, 0,
+                                 0x0001 | 0x0004 | 0x0040)  # NOSIZE | NOZORDER | SHOWWINDOW
     finally:
         u32.SetThreadDpiAwarenessContext(ctypes.c_void_p(previous))
     status.set(f"Arranged {len(windows_list)} game window" + ("s." if len(windows_list) != 1 else "."))
@@ -6724,11 +6788,49 @@ def close_games_and_quit(running_games):
     root.after(300, force_close)
 
 
+cpu_state = {"at": None, "times": {}}
+
+
+def process_cpu_time(pid):
+    """Processor time a process has used so far, in 100 ns units (None if not readable)."""
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(wintypes.HANDLE(handle), *[ctypes.byref(x) for x in t]):
+            return None
+        return sum((x.dwHighDateTime << 32) | x.dwLowDateTime for x in t[2:])  # kernel + user
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def games_cpu(pids):
+    """Share of the whole processor the running games use since the last call (0-100),
+    or None the first time. Only reads the time Windows already counts for each process."""
+    now = time.monotonic()
+    times, used = {}, 0
+    for pid in pids:
+        t = process_cpu_time(pid)
+        if t is not None:
+            times[pid] = t
+            used += max(0, t - cpu_state["times"].get(pid, t))
+    before, cpu_state["at"], cpu_state["times"] = cpu_state["at"], now, times
+    if before is None or now <= before:
+        return None
+    return min(100.0, used / 1e7 / (now - before) / (os.cpu_count() or 1) * 100)
+
+
 def refresh_info():
     helpers = {p for p in foreign if p not in in_game} - set(foreign_with_window)
     running = [g for g in games["list"] if g[0] not in helpers]
     if ui_visible():
-        draw_header_info(len(running), sum(b for _, b in running) / 2 ** 30)
+        cpu = games_cpu([p for p, _ in running]) if running else None
+        if not running:
+            cpu_state["at"] = None
+        draw_header_info(len(running), sum(b for _, b in running) / 2 ** 30, cpu)
     root.after(2000 if ui_visible() else 5000, refresh_info)
 
 
@@ -7271,12 +7373,13 @@ bw, bh = int(130 * sk), int(36 * sk)
 header_info = {"shown": None}
 
 
-def draw_header_info(running, memory):
+def draw_header_info(running, memory, cpu=None):
     """Second line of the header: avatars of the accounts in game, or a short text."""
     playing = [k for k in ordered_accounts() if k in in_game.values()] if running else []
     size = int(20 * sk)
     pictures = [small_avatar(k, size - 2) for k in playing[:4]]
-    now = (running, round(memory, 1), tuple(playing), tuple(bool(i) for i in pictures))
+    now = (running, round(memory, 1), None if cpu is None else round(cpu),
+           tuple(playing), tuple(bool(i) for i in pictures))
     if header_info["shown"] == now:
         return
     header_info["shown"] = now
@@ -7302,9 +7405,27 @@ def draw_header_info(running, memory):
         banner.create_oval(x, y - q / 2, x + q, y + q / 2, fill=GREEN, outline="", tags="info")
         x += int(13 * sk)
     banner.pictures = pictures
-    banner.create_text(x, y, anchor="w", tags="info", font=("Segoe UI", 9),
-                       text=f"{running} in game, {memory:.1f} GB" if running
-                       else "No one is playing", fill=TEXT_2 if running else MUTED)
+    label = banner.create_text(x, y, anchor="w", tags="info", font=("Segoe UI", 9),
+                               text=f"{running} in game" if running else "No one is playing",
+                               fill=TEXT_2 if running else MUTED)
+    if running:  # two small chips: memory and processor use of the games
+        load = cpu if cpu is not None else 0
+        load_colour = GREEN if load < 50 else (AMBER if load < 80 else RED)
+        chips = [("RAM", f"{memory:.1f} GB", ACCENT),
+                 ("CPU", "..." if cpu is None else f"{cpu:.0f}%", load_colour)]
+        x = banner.bbox(label)[2] + int(10 * sk)
+        h = int(19 * sk)
+        for name, value, colour in chips:
+            tag_name = banner.create_text(x + int(8 * sk), y, anchor="w", text=name, tags="info",
+                                          fill=colour, font=("Segoe UI", 7, "bold"))
+            tag_value = banner.create_text(banner.bbox(tag_name)[2] + int(5 * sk), y, anchor="w",
+                                           text=value, tags="info", fill=TEXT,
+                                           font=("Segoe UI", 9, "bold"))
+            end = banner.bbox(tag_value)[2] + int(8 * sk)
+            box = rounded_rect(banner, x, y - h / 2, end, y + h / 2, h / 2,
+                               fill=mix(BG, colour, 0.14), outline="", tags="info")
+            banner.tag_lower(box, tag_name)
+            x = end + int(6 * sk)
 
 
 header_button_bg = [None]

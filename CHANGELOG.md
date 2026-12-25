@@ -2,6 +2,14 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.12
+
+- Fixed: starting a game from the website in an account's window opened the page in your normal browser, so the game started with the wrong account and kicked the other one (error 276)
+- Fixed: Main + others: the side games could spill onto the second monitor or under the taskbar (game windows have a minimum size); they now stay inside the screen
+- New: the header shows the RAM and CPU use of the running games
+- Fixed: restarting the app (an update, say) while a group was playing counted the time for the single accounts instead of the group
+- Look: Play time shows the group's game icon
+
 ## 1.0.11
 
 - Important: security. Updates are signed by the author and the app refuses an unsigned one; the account login window only shows Roblox pages, other links open in your browser
