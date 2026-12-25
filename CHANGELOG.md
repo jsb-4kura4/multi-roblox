@@ -2,6 +2,10 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.13
+
+- Fixed: the RAM and CPU chips in the header overlapped each other on some screens
+
 ## 1.0.12
 
 - Fixed: starting a game from the website in an account's window opened the page in your normal browser, so the game started with the wrong account and kicked the other one (error 276)

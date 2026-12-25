@@ -100,7 +100,7 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.12"
+VERSION = "1.0.13"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
 # Updates are signed by the author: the public key checks the signature that publish_update.bat
 # puts in the release notes. Filled in by tools.py keygen (the private key never leaves the
@@ -110,6 +110,7 @@ SIGNED_FROM = "1.0.11"
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.13": ["Fixed: the RAM and CPU chips in the header overlapped each other on some screens"],
     "1.0.12": ["Fixed: starting a game from the website in an account's window opened the page in your normal browser, so the game started with the wrong account and kicked the other one (error 276)",
                "Fixed: Main + others: the side games could spill onto the second monitor or under the taskbar (game windows have a minimum size); they now stay inside the screen",
                "New: the header shows the RAM and CPU use of the running games",
@@ -7378,7 +7379,7 @@ def draw_header_info(running, memory, cpu=None):
     playing = [k for k in ordered_accounts() if k in in_game.values()] if running else []
     size = int(20 * sk)
     pictures = [small_avatar(k, size - 2) for k in playing[:4]]
-    now = (running, round(memory, 1), None if cpu is None else round(cpu),
+    now = (running, round(memory, 1), None if cpu is None else round(cpu), banner.winfo_width(),
            tuple(playing), tuple(bool(i) for i in pictures))
     if header_info["shown"] == now:
         return
@@ -7405,27 +7406,43 @@ def draw_header_info(running, memory, cpu=None):
         banner.create_oval(x, y - q / 2, x + q, y + q / 2, fill=GREEN, outline="", tags="info")
         x += int(13 * sk)
     banner.pictures = pictures
-    label = banner.create_text(x, y, anchor="w", tags="info", font=("Segoe UI", 9),
-                               text=f"{running} in game" if running else "No one is playing",
-                               fill=TEXT_2 if running else MUTED)
+    def width(font, text):  # measured with the font itself: always the real width
+        return int(banner.tk.call("font", "measure", font, text))
+
+    name_font, value_font = ("Segoe UI", 7, "bold"), ("Segoe UI", 9, "bold")
+    inner, gap_in, gap_out = int(9 * sk), int(5 * sk), int(6 * sk)
+    chips = []
+    text = f"{running} in game" if running else "No one is playing"
     if running:  # two small chips: memory and processor use of the games
         load = cpu if cpu is not None else 0
         load_colour = GREEN if load < 50 else (AMBER if load < 80 else RED)
         chips = [("RAM", f"{memory:.1f} GB", ACCENT),
                  ("CPU", "..." if cpu is None else f"{cpu:.0f}%", load_colour)]
-        x = banner.bbox(label)[2] + int(10 * sk)
-        h = int(19 * sk)
-        for name, value, colour in chips:
-            tag_name = banner.create_text(x + int(8 * sk), y, anchor="w", text=name, tags="info",
-                                          fill=colour, font=("Segoe UI", 7, "bold"))
-            tag_value = banner.create_text(banner.bbox(tag_name)[2] + int(5 * sk), y, anchor="w",
-                                           text=value, tags="info", fill=TEXT,
-                                           font=("Segoe UI", 9, "bold"))
-            end = banner.bbox(tag_value)[2] + int(8 * sk)
-            box = rounded_rect(banner, x, y - h / 2, end, y + h / 2, h / 2,
-                               fill=mix(BG, colour, 0.14), outline="", tags="info")
-            banner.tag_lower(box, tag_name)
-            x = end + int(6 * sk)
+        chip_w = [inner * 2 + width(name_font, n) + gap_in + width(value_font, v)
+                  for n, v, _ in chips]
+        # the "Add account" button is on the right: shorten the text when it would not fit
+        room = banner.winfo_width() - px - bw - int(14 * sk) - x if banner.winfo_width() > 200 \
+            else 10 ** 6
+        for text in (f"{running} in game", f"{running}", ""):
+            need = (width(("Segoe UI", 9), text) + int(12 * sk) if text else 0) + \
+                sum(chip_w) + gap_out * (len(chips) - 1)
+            if need <= room:
+                break
+    chip_x = x
+    if text:
+        banner.create_text(x, y, anchor="w", tags="info", font=("Segoe UI", 9), text=text,
+                           fill=TEXT_2 if running else MUTED)
+        chip_x = x + width(("Segoe UI", 9), text) + int(12 * sk)
+    h = int(19 * sk)
+    for (name, value, colour), cw in zip(chips, chip_w if chips else []):
+        end = chip_x + cw
+        rounded_rect(banner, chip_x, y - h / 2, end, y + h / 2, h / 2,
+                     fill=mix(BG, colour, 0.14), outline="", tags="info")
+        banner.create_text(chip_x + inner, y, anchor="w", text=name, tags="info", fill=colour,
+                           font=name_font)
+        banner.create_text(chip_x + inner + width(name_font, name) + gap_in, y, anchor="w",
+                           text=value, tags="info", fill=TEXT, font=value_font)
+        chip_x = end + gap_out
 
 
 header_button_bg = [None]
