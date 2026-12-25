@@ -2,7 +2,7 @@
 cd /d "%~dp0"
 if exist dist\MultiRoblox\MultiRoblox.exe goto find
 echo Building MultiRoblox.exe...
-py -m pip install pyinstaller pywebview==6.2.1 certifi
+py -m pip install pyinstaller pywebview==6.2.1 certifi cryptography
 if errorlevel 1 goto failed
 py -m PyInstaller --noconfirm --clean --onedir --noconsole --name MultiRoblox --icon "%~dp0MultiRoblox.ico" --distpath dist --workpath build --specpath build MultiRoblox.pyw
 if errorlevel 1 goto failed

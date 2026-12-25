@@ -19,3 +19,7 @@ __pycache__/
 publish_update.bat
 publish_info.bat
 fix_release_zip.bat
+make_signing_key.bat
+fix_notes_*.bat
+*.pem
+*.key

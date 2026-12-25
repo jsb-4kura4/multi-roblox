@@ -100,11 +100,22 @@ AVATAR_COLOURS = ("#3d6bff", "#8b5cf6", "#ec4899", "#f59e0b", "#14b8a6", "#ef444
 if sys.platform != "win32":
     sys.exit("This program works on Windows only.")
 
-VERSION = "1.0.10"
+VERSION = "1.0.11"
 REPO = "jsb-4kura4/multi-roblox"  # GitHub "owner/repo" for updates; filled in by publish_update.bat
+# Updates are signed by the author: the public key checks the signature that publish_update.bat
+# puts in the release notes. Filled in by tools.py keygen (the private key never leaves the
+# author's PC). Releases from SIGNED_FROM on must carry a valid signature.
+UPDATE_PUBLIC_KEY = "NFzEff5rWOxT76ladVTB/PW0fhSoSb/ZomXZuDzUXWg="
+SIGNED_FROM = "1.0.11"
 EXE = getattr(sys, "frozen", False)  # True inside MultiRoblox.exe
 # Built-in changelog; newer versions are also read from GitHub Releases.
 CHANGELOG = {
+    "1.0.11": ["Important: security. Updates are signed by the author and the app refuses an unsigned one; the account login window only shows Roblox pages, other links open in your browser",
+               "New: Play time has a \"Played with\" list; a group is one entry, from its first game until its last one closes",
+               "Fixed: Play time counted every account separately, so 3 accounts in a group showed 3 times the hours; now the real time is counted once",
+               "Fixed: old hours are moved to the group the accounts played in (the account with the most hours gives them to the group, the others go to zero)",
+               "Fixed: scrolling a short page (Play time, Friends) with the mouse wheel pushed it down and left an empty gap",
+               "Look: Add-ons are small tiles, two per row, like accounts and groups"],
     "1.0.10": ["Look: new account tiles with a tinted card, bigger avatar and name, and a coloured @username",
                "Look: short messages (like \"You are up to date\") are a small note at the bottom, without the dark cover",
                "Fixed: higher CPU use of the app in the background while the window is minimized"],
@@ -340,8 +351,28 @@ def start_game(root, event_args, name=None):
         threading.Timer(3, root.destroy).start()
 
 
+# Sites an account window may show. Roblox itself, its picture servers and the human check
+# (Arkose); Google / Apple only for "sign in with ...". Anything else is not opened in the
+# window that holds the account's login.
+WINDOW_SITES = ("roblox.com", "rbxcdn.com", "robloxlabs.com", "arkoselabs.com",
+                "funcaptcha.com", "google.com", "gstatic.com", "apple.com")
+
+
+def site_allowed(address):
+    """True for a web address inside one of WINDOW_SITES."""
+    from urllib.parse import urlparse
+    try:
+        parts = urlparse(address)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme in ("https", "http") and any(host == d or host.endswith("." + d)
+                                           for d in WINDOW_SITES)
+
+
 def account_window(name, url):
     """Separate process: a Roblox window with one account's session."""
+    import webbrowser
     import webview
 
     try:
@@ -352,6 +383,27 @@ def account_window(name, url):
             original(self, sender, args)
             if args.IsSuccess:
                 sender.CoreWebView2.Settings.IsPasswordAutosaveEnabled = True
+                try:  # the window holding the login only shows Roblox pages
+                    def guard(_s, e):
+                        # other schemes (roblox-player:, about:, data:) are left alone: the
+                        # game launch needs them
+                        if str(e.Uri).lower().startswith("http") and not site_allowed(str(e.Uri)):
+                            e.Cancel = True
+                            if e.IsUserInitiated and str(e.Uri).lower().startswith("https://"):
+                                webbrowser.open(str(e.Uri))  # a link the person clicked
+
+                    def new_window(_s, e):
+                        e.Handled = True  # never a second window with this login
+                        target = str(e.Uri)
+                        if site_allowed(target):
+                            _s.Navigate(target)
+                        elif e.IsUserInitiated and target.lower().startswith("https://"):
+                            webbrowser.open(target)
+
+                    sender.CoreWebView2.NavigationStarting += guard
+                    sender.CoreWebView2.NewWindowRequested += new_window
+                except Exception:
+                    pass  # older library: the window works as before
                 try:
                     sender.CoreWebView2.LaunchingExternalUriScheme += \
                         lambda _s, e, root=self.pywebview_window: start_game(root, e, name)
@@ -710,13 +762,14 @@ def browsing(url):
                                        "https://www.roblox.com") or "/login" in url
 
 
-def open_account(name, url, quiet=False):
+def open_account(name, url, quiet=False, group=None):
     old = processes.get(name)
     if old and old.poll() is None:
         if not quiet:
             notice(f"{name} is already open", "Its Roblox window is somewhere on your screen or taskbar.")
         return False
     processes[name] = Starting()
+    launched_by[name] = group
     if url.rstrip("/") not in ("https://www.roblox.com/home", "https://www.roblox.com/login"):
         last = settings.setdefault("last_games", {})
         remembered = url.split("#friends")[0]
@@ -1302,6 +1355,21 @@ def page_key(event, sequence):
 ring_pulse = {}  # account -> base colour of its avatar ring (In game / Launching)
 
 
+def wheel_scroll(canvas, event):
+    """Mouse wheel on a page: scrolls only when the content is taller than the window, so a
+    short page can never be pushed down and leave an empty gap above it."""
+    try:
+        region = str(canvas.cget("scrollregion")).split()
+        if len(region) == 4 and float(region[3]) - float(region[1]) <= canvas.winfo_height():
+            canvas.yview_moveto(0)
+            return
+        canvas.yview_scroll(-event.delta // 120, "units")
+        if canvas.yview()[0] < 0:
+            canvas.yview_moveto(0)
+    except tk.TclError:
+        pass
+
+
 def ui_visible():
     """False while the window is minimized or hidden: nobody sees the drawing then."""
     try:
@@ -1834,6 +1902,7 @@ states = {}
 
 pending = {}  # account -> time its game launch started
 in_game = {}      # Roblox process id -> account
+launched_by = {}  # account -> name of the group that started it (missing: started on its own)
 foreign = set()     # games not started from this app
 recently_lost = {}  # account -> time its game ended (Roblox may reopen it by itself)
 tracker_seen = {}   # account -> last known time its window started a game
@@ -1944,7 +2013,8 @@ def process_rejoin():
         times.append(now)
         rejoin_times[account] = times
         url = settings.get("last_games", {}).get(account, "")
-        if url and not browsing(url) and open_account(account, url, quiet=True):
+        if url and not browsing(url) and open_account(account, url, quiet=True,
+                                                      group=launched_by.get(account)):
             status.set(f"{account}: rejoining the game (try {len(times)} of {REJOIN_TRIES})...")
             game_log(f"rejoin account={account} try={len(times)}")
 
@@ -2179,7 +2249,7 @@ def group_step():
         account = q[index]
         sequence.update(state="waiting", games_before=len(games["list"]), since=time.time())
         status.set(f"{sequence['group']}: launching {index + 1}/{len(q)}  ·  {account}")
-        if not open_account(account, sequence["url"], quiet=True):
+        if not open_account(account, sequence["url"], quiet=True, group=sequence["group"]):
             sequence["state"] = "next"  # already open: skip
             sequence["since"] = time.time() - 999
     elif sequence["state"] == "waiting":
@@ -2221,7 +2291,7 @@ def edit_group(old_name=None):
 
     scroller.bind("<Configure>", fit_content)
     o.bind("<Configure>", lambda e: scroller.configure(scrollregion=(0, 0, e.width, e.height)))
-    d.bind("<MouseWheel>", lambda e: scroller.yview_scroll(-e.delta // 120, "units"))
+    d.bind("<MouseWheel>", lambda e: wheel_scroll(scroller, e))
 
     def wrap_to(label, frame):
         label.configure(wraplength=int(90 * sk))
@@ -2765,6 +2835,53 @@ try:
     stats.setdefault("total", {})
 except (OSError, ValueError):
     stats = {"days": {}, "total": {}}
+# "wall" time = real time with at least one account in a game. Accounts that play together
+# (a group) count once here, while each account still keeps its own time.
+stats.setdefault("wall_days", {})
+# time per "source": a group counts as one (from its first game until its last one closes),
+# an account started on its own counts as itself
+stats.setdefault("src_days", {})
+if "src_total" not in stats:
+    stats["src_total"] = dict(stats["total"])
+
+
+def merge_old_hours_into_groups():
+    """One time: the hours saved before groups were counted belong to the accounts that played
+    together. For every group, the account with the most hours gives its time to the group
+    and the other accounts of that group are set to zero (the real time was the same)."""
+    claimed = set()
+    groups = []
+    for group_name, group in settings.get("groups", {}).items():
+        members = [a for a in group.get("accounts", []) if a not in claimed]
+        if len(members) >= 2:
+            groups.append(("group:" + group_name, members))
+            claimed.update(members)
+    total = stats["src_total"]
+    for key, members in groups:
+        total[key] = total.get(key, 0) + max(stats["total"].get(a, 0) for a in members)
+        for a in members:
+            total[a] = 0
+    for day, accounts_ in stats["days"].items():
+        if day in stats["src_days"]:
+            continue
+        merged = dict(accounts_)
+        for key, members in groups:
+            best = max((merged.get(a, 0) for a in members), default=0)
+            if best:
+                merged[key] = best
+            for a in members:
+                merged.pop(a, None)
+        stats["src_days"][day] = merged
+    stats["merged_groups"] = True
+
+
+if not stats.get("merged_groups"):
+    try:
+        merge_old_hours_into_groups()
+    except Exception:
+        stats["merged_groups"] = True
+if "wall_total" not in stats:  # older data: estimate it from the account that played most
+    stats["wall_total"] = max(stats["total"].values(), default=0)
 timing = {"last": time.monotonic(), "saved": time.monotonic()}
 
 
@@ -2772,6 +2889,10 @@ def save_stats():
     days = stats["days"]
     for old in sorted(days)[:-60]:  # keep the last 60 days
         del days[old]
+    for old in sorted(stats["wall_days"])[:-60]:
+        del stats["wall_days"][old]
+    for old in sorted(stats["src_days"])[:-60]:
+        del stats["src_days"][old]
     try:
         STATS_FILE.write_text(json.dumps(stats), encoding="utf-8")
     except OSError:
@@ -2783,9 +2904,19 @@ def count_time():
     dt = min(now - timing["last"], 10)  # a sleeping PC does not count
     timing["last"] = now
     today = stats["days"].setdefault(time.strftime("%Y-%m-%d"), {})
-    for account in set(in_game.values()):
+    playing = set(in_game.values())
+    for account in playing:
         today[account] = today.get(account, 0) + dt
         stats["total"][account] = stats["total"].get(account, 0) + dt
+    sources = {("group:" + launched_by[a]) if launched_by.get(a) else a for a in playing}
+    day_sources = stats["src_days"].setdefault(time.strftime("%Y-%m-%d"), {})
+    for source in sources:
+        day_sources[source] = day_sources.get(source, 0) + dt
+        stats["src_total"][source] = stats["src_total"].get(source, 0) + dt
+    if playing:  # several accounts at the same time are one stretch of real time
+        day_key = time.strftime("%Y-%m-%d")
+        stats["wall_days"][day_key] = stats["wall_days"].get(day_key, 0) + dt
+        stats["wall_total"] += dt
     if now - timing["saved"] > 60:
         timing["saved"] = now
         save_stats()
@@ -2794,6 +2925,40 @@ def count_time():
 def format_time(seconds):
     m = int(seconds // 60)
     return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def wall_time(day):
+    """Real time in a game on that day. Days saved before this was tracked: the account that
+    played most (accounts of a group play together)."""
+    if day in stats["wall_days"]:
+        return stats["wall_days"][day]
+    return max(stats["days"].get(day, {}).values(), default=0)
+
+
+def source_label(key):
+    return key[6:] if key.startswith("group:") else key
+
+
+def source_seconds(day, key):
+    """Time of an account or group on a day; days saved before groups were counted: the account."""
+    data = stats["src_days"].get(day)
+    if data is None:
+        data = stats["days"].get(day, {})
+    return data.get(key, 0)
+
+
+def stats_sources():
+    """Groups and accounts that have play time and still exist, in the order of the accounts."""
+    existing = ordered_accounts()
+    groups = ["group:" + g for g in settings.get("groups", {})]
+    return [k for k in groups + existing
+            if stats["src_total"].get(k, 0) > 0 or k in existing]
+
+
+def source_playing(key):
+    if key.startswith("group:"):
+        return any(launched_by.get(a) == key[6:] for a in in_game.values())
+    return key in in_game.values() and not launched_by.get(key)
 
 
 def time_today(account):
@@ -2813,10 +2978,10 @@ def show_stats():
     c = tk.Canvas(o, bg=BG, highlightthickness=0)
     c.pack(fill="both", expand=True)
     view = {"period": 7, "hover": None, "width": 0, "slots": []}
-    accounts = ordered_accounts()
+    accounts = stats_sources()
 
     def seconds(day, account):
-        return stats["days"].get(day, {}).get(account, 0)
+        return source_seconds(day, account)
 
     def draw(_e=None):
         w = c.winfo_width()
@@ -2837,7 +3002,7 @@ def show_stats():
         c.create_text(pad, y, text="Play time", anchor="nw", fill=TEXT,
                       font=("Segoe UI", 16, "bold"))
         c.create_text(pad, y + int(30 * sk), anchor="nw", fill=MUTED, font=("Segoe UI", 9),
-                      text="How long each account was in a game.")
+                      text="How long you were in a game.")
         # 7 / 30 days switch
         seg_w, seg_h = int(58 * sk), int(28 * sk)
         x2 = w - pad
@@ -2859,9 +3024,9 @@ def show_stats():
             c.tag_bind(f"p{period}", "<Leave>", lambda e: c.configure(cursor=""))
         y += int(62 * sk)
         # three totals
-        today_total = sum(seconds(today_key, k) for k in accounts)
-        period_total = sum(seconds(d, k) for d in days for k in accounts)
-        all_total = sum(stats["total"].get(k, 0) for k in accounts)
+        today_total = wall_time(today_key)
+        period_total = sum(wall_time(d) for d in days)
+        all_total = stats["wall_total"]
         gap = int(10 * sk)
         tw = (inner - 2 * gap) / 3
         th = int(64 * sk)
@@ -2881,7 +3046,7 @@ def show_stats():
         rounded_rect(c, pad, y, w - pad, y + ch, int(16 * sk), fill=CARD, outline=BORDER)
         cx1, cx2 = pad + int(14 * sk), w - pad - int(14 * sk)
         base = y + ch - int(28 * sk)
-        peak = max([sum(seconds(d, k) for k in accounts) for d in days] + [60])
+        peak = max([wall_time(d) for d in days] + [60])
         step = next((st for st in (900, 1800, 3600, 7200, 10800, 14400, 21600, 43200)
                      if math.ceil(peak / st) <= 4), 86400)  # at most 4 guide lines
         lines = max(1, math.ceil(peak / step))
@@ -2898,8 +3063,9 @@ def show_stats():
             bx = cx1 + int(30 * sk) + i * slot + (slot - bar) / 2
             top_y = base
             parts = [(k, seconds(d, k)) for k in accounts if seconds(d, k) > 0]
+            share = wall_time(d) / max(1, sum(v for _, v in parts))  # real time, split by share
             for j, (k, v) in enumerate(parts):
-                hgt = max(2, v * scale)
+                hgt = max(2, v * share * scale)
                 colour = account_colour(k)
                 last = j == len(parts) - 1
                 if last:
@@ -2927,11 +3093,11 @@ def show_stats():
                                   y + 4, base + int(20 * sk), d, bx + bar / 2, top_y))
         y += ch + int(22 * sk)
         # accounts
-        c.create_text(pad, y, text="Accounts", anchor="nw", fill=TEXT,
+        c.create_text(pad, y, text="Played with", anchor="nw", fill=TEXT,
                       font=("Segoe UI", 11, "bold"))
         y += int(26 * sk)
         if not accounts:
-            c.create_text(pad, y, text="No accounts yet.", anchor="nw", fill=MUTED,
+            c.create_text(pad, y, text="Nothing played yet.", anchor="nw", fill=MUTED,
                           font=("Segoe UI", 9))
             y += int(30 * sk)
         ranked = sorted(accounts, key=lambda k: -sum(seconds(d, k) for d in days))
@@ -2944,21 +3110,28 @@ def show_stats():
             d_ = int(36 * sk)
             ax, ay = pad + int(14 * sk), y + rh / 2
             colour = account_colour(k)
-            picture = small_avatar(k, d_ - 2)
+            is_group = k.startswith("group:")
+            picture = None if is_group else small_avatar(k, d_ - 2)
             c.create_oval(ax, ay - d_ / 2, ax + d_, ay + d_ / 2, outline="",
                           fill=mix(CARD, colour, 0.35) if picture else colour)
             if picture:
                 c.create_image(ax + d_ / 2, ay, image=picture)
                 c.images.append(picture)
+            elif is_group:
+                people_glyph(c, ax + d_ / 2, ay, sk * 1.15, ())
             else:
                 c.create_text(ax + d_ / 2, ay, text=k[0].upper(), fill="white",
                               font=("Segoe UI", 11, "bold"))
-            if k in in_game.values():
+            if source_playing(k):
                 c.create_oval(ax - 2, ay - d_ / 2 - 2, ax + d_ + 2, ay + d_ / 2 + 2,
                               outline=GREEN, width=2)
             nx = ax + d_ + int(12 * sk)
-            c.create_text(nx, ay - int(10 * sk), text=k, anchor="w", fill=TEXT,
+            c.create_text(nx, ay - int(10 * sk), text=source_label(k), anchor="w", fill=TEXT,
                           font=("Segoe UI", 10, "bold"))
+            if is_group:
+                c.create_text(nx + int(c.tk.call("font", "measure", ("Segoe UI", 10, "bold"),
+                                                 source_label(k))) + int(8 * sk), ay - int(10 * sk),
+                              text="group", anchor="w", fill=FAINT, font=("Segoe UI", 8))
             right = w - pad - int(14 * sk)
             c.create_text(right, ay - int(10 * sk), text=format_time(period_k), anchor="e",
                           fill=TEXT if period_k else FAINT, font=("Segoe UI", 10, "bold"))
@@ -2969,22 +3142,23 @@ def show_stats():
             if period_k:
                 c.create_line(nx, by, nx + max(int(5 * sk), (right - nx) * period_k / best), by,
                               fill=colour, width=int(5 * sk), capstyle="round")
-            note = f"today {format_time(seconds(today_key, k))}  ·  all {format_time(stats['total'].get(k, 0))}"
+            note = f"today {format_time(seconds(today_key, k))}  ·  all {format_time(stats['src_total'].get(k, 0))}"
             c.create_text(right - int(70 * sk), ay - int(10 * sk), text=note, anchor="e",
                           fill=MUTED, font=("Segoe UI", 8))
             y += rh + int(8 * sk)
         y += int(10 * sk)
         c.configure(scrollregion=(0, 0, w, y))
-        c.yview_moveto(top / max(1, y))
+        c.yview_moveto(max(0, top) / max(1, y))
 
     def tip(day, x, top_y):
         """Small box above a day: date and the time of every account."""
         c.delete("tip")
-        rows = [(k, stats["days"].get(day, {}).get(k, 0)) for k in accounts]
+        rows = [(k, source_seconds(day, k)) for k in accounts]
         rows = [(k, v) for k, v in rows if v > 0]
         t = time.strptime(day, "%Y-%m-%d")
-        title_text = time.strftime("%A %d %b", t)
-        lines = [title_text] + ([f"{k}: {format_time(v)}" for k, v in rows] or ["Nobody played"])
+        title_text = time.strftime("%A %d %b", t) + f"  ·  {format_time(wall_time(day))} in game"
+        lines = [title_text] + ([f"{source_label(k)}: {format_time(v)}" for k, v in rows]
+                                or ["Nobody played"])
         f = ("Segoe UI", 8)
         tw = max(int(c.tk.call("font", "measure", f, l)) for l in lines) + int(30 * sk)
         lh = int(16 * sk)
@@ -3032,7 +3206,7 @@ def show_stats():
     c.bind("<Configure>", draw)
     c.bind("<Motion>", pointer)
     c.bind("<Leave>", leave)
-    o.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120, "units"))
+    o.bind("<MouseWheel>", lambda e: wheel_scroll(c, e))
     o.bind("<Escape>", lambda e: o.destroy())
 
 
@@ -3385,7 +3559,7 @@ def show_friends(join_with=None):
         o.after(400, poll)
 
     c.bind("<Configure>", draw)
-    o.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120, "units"))
+    o.bind("<MouseWheel>", lambda e: wheel_scroll(c, e))
     o.bind("<Escape>", lambda e: o.destroy())
     poll()
 
@@ -4766,49 +4940,52 @@ ADDONS = [
 AMBER = "#f5a524"
 
 
-def addon_card(sk, addon):
+def addon_tile(parent, sk, addon, height):
+    """An add-on as a tile (two per row, like accounts and groups): icon, switch, name,
+    what it does, a short warning, and its own controls while it is on."""
     enabled = bool(settings.get(addon["setting"]))
-    extra = addon.get("panel_height", 0) if enabled and addon.get("panel") else 0
-    c, inner, hook_hover = card(account_list, height_px=128 + extra, radius=26)
-    c.pack(fill="x", pady=5)
-    c.set_outline(mix(BORDER, ACCENT, 0.55) if enabled else BORDER)
+    c, inner, hook_hover = card(parent, height_px=height, radius=20)
+    c.set_outline(mix(BORDER, ACCENT, 0.6) if enabled else BORDER)
+    for item in c.find_all():  # content starts at the top of the tile, not in its middle
+        if c.type(item) == "window":
+            c.coords(item, int(14 * sk), int(14 * sk))
+            c.itemconfigure(item, anchor="nw")
     head_row = tk.Frame(inner, bg=CARD)
     head_row.pack(fill="x")
-    d = int(50 * sk)
-    picture = icon_picture(addon["icon"], d, CARD, 1.0 if enabled else 0.6)
+    d = int(38 * sk)
+    picture = icon_picture(addon["icon"], d, CARD, 1.0 if enabled else 0.55)
     icon = tk.Label(head_row, image=picture, bg=CARD, bd=0)
     icon.picture = picture  # keep a reference
-    icon.pack(side="left", anchor="n", pady=(int(2 * sk), 0))
-    toggle_switch(head_row, enabled, addon["toggle"]).pack(side="right", padx=(10, 0), anchor="n",
-                                                         pady=(int(4 * sk), 0))
-    txt = tk.Frame(head_row, bg=CARD)
-    txt.pack(side="left", padx=(14, 0), fill="x", expand=True)
-    top = tk.Frame(txt, bg=CARD)
-    top.pack(anchor="w")
-    tk.Label(top, text=addon["title"], bg=CARD, fg=TEXT,
-             font=("Segoe UI", 12, "bold")).pack(side="left")
-    pw, ph = int(36 * sk), int(17 * sk)
+    icon.pack(side="left")
+    toggle_switch(head_row, enabled, addon["toggle"]).pack(side="right", anchor="n",
+                                                         pady=(int(2 * sk), 0))
+    top = tk.Frame(inner, bg=CARD)
+    top.pack(anchor="w", pady=(int(8 * sk), 0))
+    tk.Label(top, text=addon["title"], bg=CARD, fg=TEXT if enabled else TEXT_2,
+             font=("Segoe UI", 11, "bold")).pack(side="left")
+    pw, ph = int(30 * sk), int(15 * sk)
     pill = tk.Canvas(top, width=pw, height=ph, bg=CARD, highlightthickness=0)
     colour = GREEN if enabled else FAINT
-    rounded_rect(pill, 0, 0, pw - 1, ph - 1, ph // 2, fill=mix(CARD, colour, 0.2 if enabled else 0.12),
-                 outline="")
+    rounded_rect(pill, 0, 0, pw - 1, ph - 1, ph // 2,
+                 fill=mix(CARD, colour, 0.2 if enabled else 0.12), outline="")
     pill.create_text(pw // 2, ph // 2, text="ON" if enabled else "OFF", fill=colour,
                      font=("Segoe UI", 7, "bold"))
-    pill.pack(side="left", padx=(9, 0))
-    tk.Label(txt, text=addon["text"], bg=CARD, fg=TEXT_2, font=("Segoe UI", 9),
-             justify="left", wraplength=int(250 * sk)).pack(anchor="w", pady=(2, 0))
+    pill.pack(side="left", padx=(7, 0))
+    tk.Label(inner, text=addon["text"], bg=CARD, fg=MUTED, font=("Segoe UI", 8),
+             justify="left", wraplength=int(168 * sk)).pack(anchor="w", pady=(2, 0))
     if addon.get("note"):
-        tint = mix(CARD, AMBER, 0.1)
-        box, note = tint_box(txt, tint, outline=mix(CARD, AMBER, 0.22), radius=14, padx=11, pady=6)
-        box.pack(anchor="w", fill="x", pady=(7, 0))
-        tk.Label(note, text="⚠", bg=tint, fg=AMBER, font=("Segoe UI Symbol", 8)).pack(
-            side="left", anchor="n", padx=(0, 6))
-        tk.Label(note, text=addon["note"], bg=tint, fg=TEXT_2, font=("Segoe UI", 8),
-                 justify="left", wraplength=int(225 * sk)).pack(side="left")
-    if extra:
-        tk.Frame(inner, bg=mix(CARD, BORDER, 0.8), height=1).pack(fill="x", pady=(int(10 * sk), 0))
+        tint = mix(CARD, AMBER, 0.09)
+        box, note = tint_box(inner, tint, outline=mix(CARD, AMBER, 0.2), radius=10, padx=8,
+                             pady=4)
+        box.pack(anchor="w", fill="x", pady=(int(8 * sk), 0))
+        tk.Label(note, text="⚠", bg=tint, fg=AMBER, font=("Segoe UI Symbol", 7)).pack(
+            side="left", anchor="n", padx=(0, 4))
+        tk.Label(note, text=addon["note"], bg=tint, fg=TEXT_2, font=("Segoe UI", 7),
+                 justify="left", wraplength=int(146 * sk)).pack(side="left")
+    if enabled and addon.get("panel"):
         addon["panel"](sk, tk.Frame(inner, bg=CARD), c)
     hook_hover(inner)
+    return c
 
 
 def addons_view(sk):
@@ -4819,32 +4996,22 @@ def addons_view(sk):
              fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
     tk.Label(head, text=f"{on} of {len(ADDONS)} on", bg=BG, fg=GREEN if on else FAINT,
              font=("Segoe UI", 8, "bold")).pack(side="right")
-    for addon in ADDONS:
-        addon_card(sk, addon)
-    hh = int(78 * sk)
-    soon = tk.Canvas(account_list, height=hh, bg=BG, highlightthickness=0)
-    soon.pack(fill="x", pady=(12, 5))
-
-    def draw_soon(_e=None):
-        w = soon.winfo_width()
-        if w < 20:
-            return
-        soon.delete("all")
-        rounded_rect(soon, 2, 2, w - 2, hh - 2, int(26 * sk), fill=mix(BG, CARD, 0.35),
-                     outline=BORDER_HOVER, dash=(4, 4))
-        cy = hh / 2 - int(9 * sk)
-        r_ = int(11 * sk)
-        soon.create_oval(w / 2 - r_, cy - r_, w / 2 + r_, cy + r_, outline=FAINT, width=2)
-        soon.create_line(w / 2 - r_ * 0.5, cy, w / 2 + r_ * 0.5, cy, fill=FAINT, width=2,
-                         capstyle="round")
-        soon.create_line(w / 2, cy - r_ * 0.5, w / 2, cy + r_ * 0.5, fill=FAINT, width=2,
-                         capstyle="round")
-        soon.create_text(w / 2, hh / 2 + int(15 * sk), text="More add-ons are coming",
-                         fill=TEXT_2, font=("Segoe UI", 9, "bold"))
-        soon.create_text(w / 2, hh / 2 + int(30 * sk), text="New tools will show up here after updates.",
-                         fill=MUTED, font=("Segoe UI", 8))
-
-    soon.bind("<Configure>", draw_soon)
+    gap = int(4 * sk)
+    tiles = tile_grid(sk)
+    # all tiles are as tall as the tallest one, so the rows stay even
+    height = 186 + (70 if any(settings.get(a["setting"]) and a.get("panel") for a in ADDONS)
+                    else 0)
+    for i, addon in enumerate(ADDONS):
+        col = i % 2
+        addon_tile(tiles, sk, addon, height).grid(
+            row=i // 2, column=col, sticky="ew", padx=(0, gap) if col == 0 else (gap, 0), pady=gap)
+    col = len(ADDONS) % 2
+    soon = add_tile(tiles, sk, "More add-ons are coming", lambda: None)
+    soon.configure(height=int((height if col else 84) * sk), cursor="")
+    for event in ("<Enter>", "<Leave>", "<Button-1>"):
+        soon.unbind(event)
+    soon.grid(row=len(ADDONS) // 2, column=col, columnspan=1 if col else 2, sticky="nsew",
+              padx=0 if not col else (gap, 0), pady=gap)
 
 
 def refresh(to_top=False):
@@ -5304,6 +5471,34 @@ def version_tuple(w):
     return tuple(int(x) for x in re.findall(r"\d+", w)[:4])
 
 
+def signature_of(body):
+    found = re.search(r"sha256-signature[:\s]+([A-Za-z0-9+/]{86}==)", body or "")
+    return found.group(1) if found else None
+
+
+def strip_checks(body):
+    """Release notes without the checksum and signature lines."""
+    body = re.sub(r"sha256-signature[:\s]+\S+", "", body or "")
+    return re.sub(r"sha256[:\s]+[0-9a-fA-F]{64}", "", body).strip()
+
+
+def update_is_signed(version, sha, signature):
+    """True when the installer's checksum carries the author's signature. Releases from before
+    signing started (and a build without a key) are accepted by their checksum alone."""
+    if not UPDATE_PUBLIC_KEY or version_tuple(version) < version_tuple(SIGNED_FROM):
+        return True
+    if not sha or not signature:
+        return False
+    try:
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBLIC_KEY)).verify(
+            base64.b64decode(signature), bytes.fromhex(sha))
+        return True
+    except Exception:
+        return False
+
+
 def check_updates(manual=False):
     """Background thread: asks GitHub for the newest release."""
     import urllib.request
@@ -5327,8 +5522,8 @@ def check_updates(manual=False):
             notes = data.get("body") or ""
             sha = re.search(r"sha256[:\s]+([0-9a-fA-F]{64})", notes)
             result.update(state="new", version=newest, url=url, page=data.get("html_url", ""),
-                         sha=sha.group(1).lower() if sha else None,
-                         notes=re.sub(r"sha256[:\s]+[0-9a-fA-F]{64}", "", notes).strip())
+                         sha=sha.group(1).lower() if sha else None, sig=signature_of(notes),
+                         notes=strip_checks(notes))
         else:
             result["state"] = "none"
     except Exception as err:
@@ -5360,6 +5555,11 @@ def download_and_install():
         if update_info.get("sha") and digest.hexdigest() != update_info["sha"]:
             installer.unlink(missing_ok=True)
             raise RuntimeError("The downloaded file is damaged (checksum mismatch).")
+        if not update_is_signed(update_info["version"], update_info.get("sha"),
+                                update_info.get("sig")):
+            installer.unlink(missing_ok=True)
+            raise RuntimeError("This update is not signed by the author, so it was not "
+                               "installed.")
         update_info.update(state="ready", file=str(installer))
     except Exception as err:
         update_info.update(state="download_failed", error=str(err))
@@ -5451,6 +5651,17 @@ def handle_updates():
 update_view = {"shown": 0.0}  # progress as drawn (glides towards the real one)
 
 
+def update_lines():
+    """The change lines of the update that is on offer, without the checksum lines."""
+    lines = [l.strip().lstrip("-*• ").strip() for l in update_info.get("notes", "").splitlines()]
+    return [l for l in lines if l and "sha256" not in l.lower() and not l.startswith("#")
+            and not re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", l, re.I)]
+
+
+def important_update():
+    return is_important(update_lines())
+
+
 def show_update_bar():
     """Card above the Join field: a new version is available / downloading / installing."""
     for w in update_bar.winfo_children():
@@ -5498,8 +5709,10 @@ def show_update_bar():
             c.create_line(left + 3, y, left + 4, y, fill=ACCENT, width=int(6 * sk),
                           capstyle="round", tags=("card", "bar"))
         else:
-            c.create_text(left, int(23 * sk), anchor="w", text=f"Version {version} is here",
-                          fill=TEXT, font=("Segoe UI", 11, "bold"), tags="card")
+            c.create_text(left, int(23 * sk), anchor="w", fill=TEXT, tags="card",
+                          text=(f"Important update {version} is here" if important_update()
+                                else f"Version {version} is here"),
+                          font=("Segoe UI", 11, "bold"))
             c.create_text(left, int(43 * sk), anchor="w", text="See what's new", tags=(
                 "card", "news"), fill=lighten(ACCENT, 50), font=("Segoe UI", 9))
             c.create_text(w - int(18 * sk), cy, text="✕", fill=MUTED,
@@ -5542,13 +5755,12 @@ def ask_update():
     sk = root.winfo_fpixels("1i") / 96
     d = Window(root, bg=BG, padx=int(24 * sk), pady=int(22 * sk))
     d.title("Update")
-    tk.Label(d, text=f"Update to {update_info['version']}?", bg=BG, fg=TEXT,
+    tk.Label(d, text=(f"Important update to {update_info['version']}?" if important_update()
+                      else f"Update to {update_info['version']}?"), bg=BG, fg=TEXT,
              font=("Segoe UI", 17, "bold")).pack(anchor="w")
     tk.Label(d, text=f"You have {VERSION}. This is what is new:", bg=BG, fg=MUTED,
              font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 12))
-    lines = [l.strip().lstrip("-*• ").strip() for l in update_info.get("notes", "").splitlines()]
-    lines = [l for l in lines if l and "sha256" not in l.lower() and not l.startswith("#")
-             and not re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", l, re.I)]
+    lines = update_lines()
     if lines:
         box_w, box_h = int(392 * sk), int(250 * sk)
         frame = tk.Canvas(d, width=box_w, height=box_h, bg=BG, highlightthickness=0)
@@ -5581,7 +5793,7 @@ def ask_update():
             move_thumb()
 
             def wheel(e):
-                view.yview_scroll(-1 if e.delta > 0 else 1, "units")
+                wheel_scroll(view, e)
 
             d.bind("<MouseWheel>", wheel)
             view.bind("<MouseWheel>", wheel)
@@ -5636,6 +5848,7 @@ def fetch_old_versions():
             sha = re.search(r"sha256[:\s]+([0-9a-fA-F]{64})", release.get("body") or "")
             found.append({"version": version_str, "url": url,
                           "sha": sha.group(1).lower() if sha else None,
+                          "sig": signature_of(release.get("body") or ""),
                           "date": str(release.get("published_at", ""))[:10]})
         found.sort(key=lambda x: version_tuple(x["version"]), reverse=True)
         rollback_list.update(state="done", versions=found)
@@ -5747,7 +5960,7 @@ def fetch_changelog():
                                      headers={"User-Agent": "MultiRoblox"})
         with urllib.request.urlopen(req, timeout=10) as response:
             for release in json.loads(response.read().decode("utf-8")):
-                content = re.sub(r"sha256[:\s]+[0-9a-fA-F]{64}", "", release.get("body") or "")
+                content = strip_checks(release.get("body") or "")
                 lines = [l.strip(" -*•\t") for l in content.splitlines() if l.strip(" -*•\t")]
                 # a bare "Version 1.0.7" / "v1.0.7" / "# ..." heading line is not a change
                 lines = [l for l in lines if not re.fullmatch(r"(version\s*)?v?\d+(\.\d+)+", l, re.I)
@@ -5760,16 +5973,23 @@ def fetch_changelog():
     github_changelog["_done"] = True
 
 
-CHANGE_KINDS = {"new": ("NEW", "GREEN"), "fixed": ("FIX", "AMBER"), "look": ("LOOK", "VIOLET")}
+RED = "#ef4444"
+CHANGE_KINDS = {"important": ("IMPORTANT", "RED"), "new": ("NEW", "GREEN"),
+                "fixed": ("FIX", "AMBER"), "look": ("LOOK", "VIOLET")}
+
+
+def is_important(items):
+    """True when the update has a line that starts with "Important:" (it only gets a label)."""
+    return any(l.partition(": ")[0].strip().lower() == "important" for l in items)
 
 
 def draw_change_lines(area, items, pad_x, y, w, sk):
     """List of changes on a canvas: a coloured NEW / FIX / LOOK chip and the text; returns the
     y below the last line. Used by What's new and by the update window."""
-    chip_w = int(40 * sk)
+    chip_w = int((68 if is_important(items) else 40) * sk)
     prefixed = kinds_used(items)
     # fixes first, then new things, then looks; the order inside each group is kept
-    order = {"fixed": 0, "new": 1, "look": 2}
+    order = {"important": -1, "fixed": 0, "new": 1, "look": 2}
     items = sorted(items, key=lambda l: order.get(l.partition(": ")[0].strip().lower(), 3))
     for line in items:
         kind, _, rest = line.partition(": ")
@@ -5795,7 +6015,7 @@ def draw_change_lines(area, items, pad_x, y, w, sk):
 
 
 def kinds_used(items):
-    return any(l.partition(": ")[0].strip().lower() in ("new", "fixed", "look") and ": " in l
+    return any(l.partition(": ")[0].strip().lower() in ("important", "new", "fixed", "look") and ": " in l
                for l in items)
 
 
@@ -5827,7 +6047,7 @@ def show_changelog():
     area = tk.Canvas(o, bg=BG, highlightthickness=0)
     area.pack(fill="both", expand=True)
     view = {"shown": None, "width": 0}
-    o.bind("<MouseWheel>", lambda e: area.yview_scroll(-e.delta // 120, "units"))
+    o.bind("<MouseWheel>", lambda e: wheel_scroll(area, e))
     o.bind("<Escape>", lambda e: o.destroy())
 
     def build(_e=None):
@@ -6180,14 +6400,16 @@ clicker_view = {}
 
 
 def clicker_controls(sk, parent, card_canvas):
-    """The auto clicker's settings, shown inside its add-on card while it is on."""
-    parent.pack(fill="x", pady=(int(10 * sk), 0))
-    subtitle = tk.Label(parent, text=clicker_text(), bg=CARD, fg=MUTED, font=("Segoe UI", 9))
-    slot = tk.Frame(parent, bg=CARD)
-    slot.pack(side="right")
-    button(parent, "Speed", BORDER, clicker_settings, width_px=74, height_px=34, round_=17).pack(
-        side="right", padx=(0, 8))
-    subtitle.pack(side="left")
+    """The auto clicker's settings, shown inside its add-on tile while it is on."""
+    parent.pack(fill="x", pady=(int(8 * sk), 0))
+    subtitle = tk.Label(parent, text=clicker_text(), bg=CARD, fg=MUTED, font=("Segoe UI", 8))
+    subtitle.pack(anchor="w")
+    row = tk.Frame(parent, bg=CARD)
+    row.pack(fill="x", pady=(int(6 * sk), 0))
+    slot = tk.Frame(row, bg=CARD)
+    slot.pack(side="left")
+    button(row, "Speed", BORDER, clicker_settings, width_px=64, height_px=30, round_=15).pack(
+        side="left", padx=(8, 0))
     clicker_view.clear()
     clicker_view.update(c=card_canvas, slot=slot, subtitle=subtitle, state=None)
     show_clicker()
@@ -6204,7 +6426,7 @@ def show_clicker():
             for w in v["slot"].winfo_children():
                 w.destroy()
             button(v["slot"], "■  Stop" if on else "▶  Start", RED if on else GREEN,
-                   toggle_clicker, width_px=96, height_px=34, round_=17).pack()
+                   toggle_clicker, width_px=82, height_px=30, round_=15).pack()
             v["c"].set_outline(mix(BORDER, GREEN, 0.5) if on else mix(BORDER, ACCENT, 0.55))
         v["subtitle"].configure(text=clicker_text())
     except tk.TclError:
@@ -6609,7 +6831,7 @@ def open_settings():
         scroll_canvas.coords(content_id, (e.width - w) // 2, 0)
 
     scroll_canvas.bind("<Configure>", fit_content)
-    top.bind("<MouseWheel>", lambda e: scroll_canvas.yview_scroll(-e.delta // 120, "units"))
+    top.bind("<MouseWheel>", lambda e: wheel_scroll(scroll_canvas, e))
 
     def wrap_to(label, frame):
         """Text that wraps to the width it really has, however wide the window is."""

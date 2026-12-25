@@ -2,6 +2,15 @@
 
 All notable changes to Multi Roblox.
 
+## 1.0.11
+
+- Important: security. Updates are signed by the author and the app refuses an unsigned one; the account login window only shows Roblox pages, other links open in your browser
+- New: Play time has a "Played with" list; a group is one entry, from its first game until its last one closes
+- Fixed: Play time counted every account separately, so 3 accounts in a group showed 3 times the hours; now the real time is counted once
+- Fixed: old hours are moved to the group the accounts played in (the account with the most hours gives them to the group, the others go to zero)
+- Fixed: scrolling a short page (Play time, Friends) with the mouse wheel pushed it down and left an empty gap
+- Look: Add-ons are small tiles, two per row, like accounts and groups
+
 ## 1.0.10
 
 - Look: new account tiles with a tinted card, bigger avatar and name, and a coloured @username
